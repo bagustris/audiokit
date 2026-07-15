@@ -87,36 +87,38 @@ def verify_integrity(
     Raises ``AudiokitError`` listing all mismatches when *strict* is True
     (default); otherwise returns ``False`` on the first mismatch.
     """
-    manifest_path = Path(manifest_path)
+    manifest = _load_manifest(Path(manifest_path))
     root = Path(root_dir)
-    manifest = _load_manifest(manifest_path)
 
     errors: list[str] = []
     for rel_path, info in manifest.get("files", {}).items():
-        full_path = root / rel_path
-        if not full_path.exists():
-            errors.append(f"MISSING: {rel_path}")
-            if not strict:
-                break
+        error = _check_file(root, rel_path, info)
+        if error is None:
             continue
+        errors.append(error)
+        if not strict:
+            break
 
-        expected = info.get("sha256", "")
-        ok, got = _sha256_check(full_path, expected) if expected else (True, "")
-        if not ok:
-            errors.append(
-                f"SHA-256 MISMATCH: {rel_path} "
-                f"(expected {expected[:16]}..., got {got[:16]}...)"
-            )
-            if not strict:
-                break
+    if not errors:
+        return True
+    if strict:
+        raise AudiokitError("Integrity check failed:\n  " + "\n  ".join(errors))
+    return False
 
-    if errors:
-        if strict:
-            raise AudiokitError(
-                "Integrity check failed:\n  " + "\n  ".join(errors)
-            )
-        return False
-    return True
+
+def _check_file(root: Path, rel_path: str, info: dict) -> "str | None":
+    """Return an error message for *rel_path* under *root*, or ``None`` if OK."""
+    full_path = root / rel_path
+    if not full_path.exists():
+        return f"MISSING: {rel_path}"
+
+    expected = info.get("sha256", "")
+    if not expected:
+        return None
+    ok, got = _sha256_check(full_path, expected)
+    if ok:
+        return None
+    return f"SHA-256 MISMATCH: {rel_path} (expected {expected[:16]}..., got {got[:16]}...)"
 
 
 def _load_manifest(manifest_path: Path) -> dict:
