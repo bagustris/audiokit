@@ -31,13 +31,15 @@ class TestNumpyStandardScaler:
 
     def test_transform_raises_on_ndim_mismatch(self):
         scaler = NumpyStandardScaler(mean=[0.0], scale=[1.0])
+        x = np.array([1.0, 2.0])
         with pytest.raises(ValueError, match="2D"):
-            scaler.transform(np.array([1.0, 2.0]))
+            scaler.transform(x)
 
     def test_transform_raises_on_feature_count_mismatch(self):
         scaler = NumpyStandardScaler(mean=[0.0, 0.0], scale=[1.0, 1.0], n_features=2)
+        x = np.array([[1.0]])
         with pytest.raises(ValueError, match="Expected 2"):
-            scaler.transform(np.array([[1.0]]))
+            scaler.transform(x)
 
 
 def test_scaler_to_json_and_back(tmp_path):
@@ -70,8 +72,9 @@ def test_scaler_from_json_unsupported_type_raises(tmp_path):
 def test_scaler_to_json_unknown_type_raises():
     class WeirdScaler:
         pass
+    scaler = WeirdScaler()
     with pytest.raises(AudiokitError, match="Unknown scaler"):
-        scaler_to_json(WeirdScaler(), "/dev/null")
+        scaler_to_json(scaler, "/dev/null")
 
 
 def test_scaler_from_json_missing_mean_or_scale_raises(tmp_path):
