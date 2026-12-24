@@ -1,5 +1,6 @@
 """Small CLI helpers shared by the consuming toolkits' command-line tools."""
 
+import shutil
 import sys
 from typing import Callable
 
@@ -14,13 +15,18 @@ def render_mic_level(chunk, prefix: str = "  ", suffix: str = "") -> None:
     Overwrites the current line with ``\\r``; the caller is responsible for
     clearing or advancing the line before printing other output.
     An optional ``suffix`` (e.g. a running count) is appended after the bar.
+    The line is cut or space-padded to one column less than the terminal width,
+    so it never wraps and always covers what the previous call wrote.
     """
     energy = float(np.sqrt(np.mean(np.asarray(chunk, dtype=np.float64) ** 2)))
-    bar = "█" * min(int(energy * 500), 40)
-    line = f"\r{prefix}mic: {bar:<40} {energy:.4f}"
+    # ASCII on purpose: "█" is unencodable on some stdouts (cp932, cp1252) and
+    # drawn double-width by some CJK terminals.
+    bar = "#" * min(int(energy * 500), 40)
+    line = f"{prefix}mic: {bar:<40} {energy:.4f}"
     if suffix:
         line += f"  |  {suffix}"
-    sys.stdout.write(line)
+    width = shutil.get_terminal_size().columns - 1
+    sys.stdout.write(f"\r{line[:width]:<{width}}")
     sys.stdout.flush()
 
 

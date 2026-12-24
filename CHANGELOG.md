@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `render_mic_level` accepts an optional `suffix`, shown after the energy value
+  (e.g. a running event count).
+- Tests for `render_mic_level`.
+
+### Fixed
+- `render_mic_level` draws its bar with ASCII `#` instead of `█`, which raised
+  `UnicodeEncodeError` on cp932, cp1252, and ASCII stdouts and could be drawn
+  double-width by CJK terminals.
+- `render_mic_level` cuts or pads its line to the terminal width, so a long
+  suffix no longer wraps and a shorter one no longer leaves stale text behind.
+
 ## [0.2.0] - 2026-06-10
 
 ### Added
