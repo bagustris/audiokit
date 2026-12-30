@@ -26,8 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `download_file` reported success when the connection ended early and no `sha256`
-  was given, waited forever on a stalled connection (now 60 s), and downloaded a
-  complete file again when the server supports `Range`.
+  was given, and waited forever on a stalled connection (now 60 s).
+- `download_file` accepted wrong bytes when the server answered a resume request
+  with another range than the missing one, and an empty file for `204 No Content`.
+  It now checks `Content-Range`, `Content-Length` and the status, and starts again
+  from zero or raises `AudiokitError`.
 - `download_file` could damage a file that another thread or process had just
   verified and moved to the same `dest`. Calls for the same `dest` now run one after
   the other, with a lock file `.<name>.lock` next to it that is removed at the end.

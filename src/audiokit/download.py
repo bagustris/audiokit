@@ -7,6 +7,7 @@ Progress is written to stderr and can be silenced with ``progress=False``.
 
 import hashlib
 import os
+import re
 import sys
 import tarfile
 import urllib.error
@@ -19,6 +20,7 @@ from ._lock import file_lock
 from .errors import AudiokitError
 
 _TIMEOUT = 60  # seconds without any data
+_CONTENT_RANGE = re.compile(r"bytes ([0-9]+)-([0-9]+)/([0-9]+)", re.IGNORECASE)
 
 
 def verify_sha256(path: "Path | str", expected: str) -> bool:
@@ -64,13 +66,13 @@ def download_file(
     Supports ``http(s)://`` and ``file://`` URLs. The data goes to
     ``<dest>.part``, which becomes ``dest`` only when it is complete, so an
     existing ``dest`` is always a whole file. A later call resumes the partial
-    file with an HTTP ``Range`` request; servers that ignore it (returning
-    ``200`` instead of ``206``) trigger a clean restart.
+    file with an HTTP ``Range`` request. If the server does not answer with
+    exactly the missing bytes, the download starts again from zero.
 
     When *sha256* is provided the digest of the file is verified before it is
     moved to ``dest``, and an existing ``dest`` that matches is not downloaded
-    again. Without it, that needs a server that supports ``Range`` and reports
-    the size of the existing file.
+    again. Without it, nothing shows that an existing ``dest`` is still the file
+    on the server, so every call downloads it.
 
     Calls for the same ``dest``, from any thread or process, run one after the
     other.
@@ -104,86 +106,118 @@ def _download_and_publish(url: str, part: Path, dest: Path, sha256: str, progres
     """Download to ``part``, which no other caller may use, and move it to ``dest``."""
     if sha256 and verify_sha256(dest, sha256):
         return  # another caller downloaded it while this one waited
-    if not sha256 and not part.exists() and _is_complete(url, dest):
-        return
-    _download_to(part, url, progress)
+    _download_to(part, url, sha256, progress)
     _raise_if_hash_mismatch(part, dest, sha256)
     os.replace(part, dest)
 
 
-def _open(url: str, start: int):  # noqa: ANN202
+def _open(url: str, start: int = 0):  # noqa: ANN202
     req = urllib.request.Request(url)
     if start > 0:
         req.add_header("Range", f"bytes={start}-")
     return urllib.request.urlopen(req, timeout=_TIMEOUT)  # noqa: S310 - explicit scheme support
 
 
-def _is_complete(url: str, dest: Path) -> bool:
-    """Return ``True`` if the server has nothing after the end of ``dest``."""
-    size = dest.stat().st_size if dest.exists() else 0
-    if not size or url.startswith("file:"):
-        return False
-    try:
-        with _open(url, size):
-            return False
-    except urllib.error.HTTPError as exc:
-        return exc.code == 416 and _total_size(exc.headers) == size
-
-
-def _download_to(part: Path, url: str, progress: bool) -> None:
-    start = part.stat().st_size if part.exists() else 0
+def _open_rest(url: str, start: int):  # noqa: ANN202
+    """Request the bytes from ``start`` on. Return ``None`` if the answer can't be used."""
     try:
         response = _open(url, start)
     except urllib.error.HTTPError as exc:
-        if exc.code != 416 or not start:
+        if exc.code != 416:
             raise
-        if _total_size(exc.headers) == start:
+        exc.close()
+        return None
+    if getattr(response, "status", None) == 206 and not _is_rest(response, start):
+        response.close()
+        return None
+    return response
+
+
+def _download_to(part: Path, url: str, sha256: str, progress: bool) -> None:
+    """Complete ``part``, or download it again from the start if that is not safe."""
+    start = part.stat().st_size if part.exists() else 0
+    response = _open_rest(url, start) if start else None
+    if response is None:
+        if start and sha256 and verify_sha256(part, sha256):
             return  # nothing is missing
         start = 0
-        response = _open(url, start)
+        response = _open(url)
 
     with response:
-        if getattr(response, "status", None) != 206:
-            start = 0
-        total_size = _total_size(response.headers)
-        _write_response(response, part, start, total_size, progress)
+        status = getattr(response, "status", None)  # None if the URL is not HTTP
+        if status == 206 and start:
+            total_size = _range_of(response)[2]
+        elif status in (200, None):
+            start, total_size = 0, _body_size(response, url)
+        else:
+            raise AudiokitError(f"Download failed: unexpected HTTP status {status} for {url}")
+        received = _write_response(response, part, start, total_size, progress)
         _finish_progress(progress, total_size)
-    received = part.stat().st_size
-    if total_size > 0 and received != total_size:
-        raise AudiokitError(
-            f"Download incomplete: received {received} of {total_size} bytes "
-            f"for {url}. Run it again to resume."
-        )
+
+    if total_size is None or received == total_size:
+        return
+    if received > total_size:
+        part.unlink()
+        raise AudiokitError(f"Download failed: received more than {total_size} bytes for {url}")
+    raise AudiokitError(
+        f"Download incomplete: received {received} of {total_size} bytes "
+        f"for {url}. Run it again to resume."
+    )
 
 
-def _total_size(headers) -> int:  # noqa: ANN001
-    """Size of the whole file, or 0 if the server does not tell."""
-    size = headers.get("Content-Range", "").split("/")[-1] or headers.get("Content-Length", "")
-    return int(size) if size.isdigit() else 0
+def _range_of(response) -> "tuple[int, int, int] | None":  # noqa: ANN001
+    """First byte, last byte and size of the whole file from ``Content-Range``."""
+    match = _CONTENT_RANGE.fullmatch(response.headers.get("Content-Range", "").strip())
+    return tuple(int(number) for number in match.groups()) if match else None
 
 
-def _write_response(response, part: Path, start: int, total_size: int, progress: bool) -> None:  # noqa: ANN001
-    with part.open("ab" if start > 0 else "wb") as f:
-        downloaded = start
-        while True:
-            chunk = response.read(8192)
-            if not chunk:
+def _is_rest(response, start: int) -> bool:  # noqa: ANN001
+    """Return ``True`` if a 206 response is for all bytes from ``start`` to the end."""
+    first, last, total_size = _range_of(response) or (0, 0, 0)
+    size = total_size - start
+    return (
+        first == start <= last == total_size - 1
+        and response.headers.get("Content-Length", str(size)).strip() == str(size)
+    )
+
+
+def _body_size(response, url: str) -> "int | None":  # noqa: ANN001
+    """``Content-Length``, or ``None`` if the end of the body is marked otherwise."""
+    size = response.headers.get("Content-Length")
+    if size is None or getattr(response, "chunked", False):
+        return None
+    if not re.fullmatch("[0-9]+", size.strip()):
+        raise AudiokitError(f"Download failed: invalid Content-Length {size!r} for {url}")
+    return int(size)
+
+
+def _write_response(response, part: Path, start: int, total_size: "int | None", progress: bool) -> int:  # noqa: ANN001
+    """Write the body from ``start`` on and return the size of the file.
+
+    Stops early, with a size over ``total_size``, if there is more data than announced.
+    """
+    downloaded = start
+    with part.open("r+b" if start else "wb") as f:
+        f.seek(start)
+        while chunk := response.read(8192):
+            downloaded += len(chunk)
+            if total_size is not None and downloaded > total_size:
                 break
             f.write(chunk)
-            downloaded += len(chunk)
             _write_progress(downloaded, total_size, progress)
+    return downloaded
 
 
-def _write_progress(downloaded: int, total_size: int, progress: bool) -> None:
-    if not progress or total_size <= 0:
+def _write_progress(downloaded: int, total_size: "int | None", progress: bool) -> None:
+    if not progress or not total_size:
         return
     pct = min(100, downloaded * 100 // total_size)
     sys.stderr.write(f"\r  {pct}%")
     sys.stderr.flush()
 
 
-def _finish_progress(progress: bool, total_size: int) -> None:
-    if progress and total_size > 0:
+def _finish_progress(progress: bool, total_size: "int | None") -> None:
+    if progress and total_size:
         sys.stderr.write("\n")
         sys.stderr.flush()
 
