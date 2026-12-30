@@ -40,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `download_file` could damage a file that another thread or process had just
   verified and moved to the same `dest`. Calls for the same `dest` now run one after
   the other, with a lock file `.<name>.lock` next to it that is removed at the end.
+  If the lock file belongs to another user or the file system does not support locks,
+  the lock file stays, and each call uses a partial file of its own that can't be resumed.
+- `download_file` failed on every call after an interruption if the server refused
+  `Range` requests, for example with 403, until the partial file was deleted by hand.
 - `energy_vad` lost many events that were still going on at the end of the signal,
   and short ones near the start or end.
 - `run_cli` prints the error message to stderr before it exits with 1.

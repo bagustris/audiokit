@@ -29,6 +29,7 @@ class _Source(NamedTuple):
     """The version of the remote file that the bytes in a partial file come from."""
 
     url_sha256: str  # not the URL itself, which can contain a password or token
+    final_url_sha256: str  # after redirects, since an ETag is only unique within one URL
     etag: str
     size: int
 
@@ -89,10 +90,14 @@ def download_file(
     on the server, so every call downloads it.
 
     Calls for the same ``dest``, from any thread or process, run one after the
-    other.
+    other. This uses a lock file ``.<name>.lock`` next to ``dest``. If it belongs
+    to another user, or the file system does not support locks, the calls do not
+    wait. Each then uses a partial file of its own, which can't be resumed and
+    stays behind if the process is killed.
 
     Raises ``AudiokitError`` on failure, also if the connection stalls or the
-    transfer ends early.
+    transfer ends early. If the server does not send the size, only *sha256* can
+    show that a transfer ended early.
     """
     dest = Path(dest)
     if sha256 and verify_sha256(dest, sha256):
@@ -140,12 +145,17 @@ def _save_source(part: Path, url: str, response, size: "int | None") -> None:  #
     """Record the source of a new partial file, unless no later response could confirm it."""
     etag = response.headers.get("ETag", "").strip()
     if size and _STRONG_ETAG.fullmatch(etag):
-        source = _Source(_url_sha256(url), etag, size)
+        source = _Source(_url_sha256(url), _final_url_sha256(response), etag, size)
         _source_path(part).write_text(json.dumps(source._asdict()), encoding="utf-8")
 
 
 def _url_sha256(url: str) -> str:
     return hashlib.sha256(url.encode()).hexdigest()
+
+
+def _final_url_sha256(response) -> str:  # noqa: ANN001
+    # Without the query, which is a new signature each time on some file hosts.
+    return _url_sha256(response.url.split("?")[0])
 
 
 def _load_source(part: Path) -> "_Source | None":
@@ -183,11 +193,15 @@ def _open_rest(url: str, start: int, source: "_Source | None"):  # noqa: ANN202
     try:
         response = _open(url, start, source)
     except urllib.error.HTTPError as exc:
-        if exc.code != 416:
-            raise
+        if exc.code in (408, 429) or exc.code >= 500:
+            raise  # maybe a later call can resume
         exc.close()
         return None
-    if getattr(response, "status", None) == 206 and not _is_rest(response, start, source):
+    status = getattr(response, "status", None)
+    if (
+        status == 206 and not _is_rest(response, start, source)
+        or status == 200 and "Content-Range" in response.headers  # is it the whole file?
+    ):
         response.close()
         return None
     return response
@@ -223,7 +237,7 @@ def _download_to(part: Path, url: str, sha256: str, progress: bool) -> None:
         raise AudiokitError(f"Download failed: received more than {total_size} bytes for {url}")
     raise AudiokitError(
         f"Download incomplete: received {received} of {total_size} bytes "
-        f"for {url}. Run it again to continue."
+        f"for {url}. Run it again."
     )
 
 
@@ -236,8 +250,12 @@ def _range_of(response) -> "tuple[int, int, int] | None":  # noqa: ANN001
 def _is_rest(response, start: int, source: "_Source | None") -> bool:  # noqa: ANN001
     """Return ``True`` if a 206 response is for all bytes from ``start`` to the end of ``source``."""
     first, last, total_size = _range_of(response) or (0, 0, 0)
-    if source and (total_size != source.size or response.headers.get("ETag", "").strip() != source.etag):
-        return False  # some servers ignore If-Range
+    if source and (
+        total_size != source.size
+        or response.headers.get("ETag", "").strip() != source.etag  # some servers ignore If-Range
+        or _final_url_sha256(response) != source.final_url_sha256
+    ):
+        return False
     size = total_size - start
     return (
         first == start <= last == total_size - 1

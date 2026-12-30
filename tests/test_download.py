@@ -63,10 +63,9 @@ def test_download_file_url_restarts_partial_destination(tmp_path):
     assert dest.read_bytes() == payload
 
 
-def test_download_bad_url_raises():
+def test_download_bad_url_raises(tmp_path):
     with pytest.raises(AudiokitError):
-        download_file("http://127.0.0.1:1/nope.bin", "/tmp/audiokit_should_not_exist.bin",
-                      progress=False)
+        download_file("http://127.0.0.1:1/nope.bin", tmp_path / "nope.bin", progress=False)
 
 
 def _reply_from_file(handler):
@@ -228,9 +227,44 @@ def test_partial_file_of_another_url_is_restarted(range_server, tmp_path, with_s
     assert dest.read_bytes() == range_server.payload
 
 
+def test_source_of_an_older_partial_file_is_not_used(range_server, tmp_path):
+    dest = tmp_path / "model.onnx"
+    _interrupt(range_server, dest)
+    first, range_server.payload, range_server.etag = range_server.payload, b"n" * 204_800, None
+    range_server.limit = 1000
+    with pytest.raises(AudiokitError, match="received 1000 of"):
+        download_file(range_server.url + "?v=2", dest, progress=False)
+
+    range_server.payload, range_server.etag, range_server.limit = first, '"v1"', 10**9
+    download_file(range_server.url, dest, progress=False)
+    assert dest.read_bytes() == first
+
+
+@pytest.mark.parametrize("target, resumed", [("/v2/model.onnx", False), ("/v1/model.onnx?sig=2", True)])
+def test_partial_file_is_resumed_only_from_the_same_redirect_target(
+    range_server, tmp_path, target, resumed
+):
+    def respond(handler):
+        if handler.path == "/model.onnx":
+            return handler.reply(302, b"", {"Location": range_server.target, "Content-Length": 0})
+        _reply_from_file(handler)
+
+    dest = tmp_path / "model.onnx"
+    range_server.respond, range_server.target = respond, "/v1/model.onnx?sig=1"
+    _interrupt(range_server, dest)
+    range_server.target = target
+    if not resumed:                                          # another file with the same ETag and size
+        range_server.payload = b"n" * 204_800
+    download_file(range_server.url, dest, progress=False)
+    assert dest.read_bytes() == range_server.payload
+    assert ((None, None) in range_server.requests) is not resumed
+
+
 @pytest.mark.parametrize("source", [
-    None, "", "[]", "{}", '{"url_sha256": "", "etag": "\\"v1\\"", "size": "8"}',
-    '{"url_sha256": "", "etag": 1, "size": 8}', '{"url_sha256": "", "etag": "\\"v1\\"", "size": 8}',
+    None, "", "[]", "{}",
+    '{"url_sha256": "", "final_url_sha256": "", "etag": "\\"v1\\"", "size": "8"}',
+    '{"url_sha256": "", "final_url_sha256": "", "etag": 1, "size": 8}',
+    '{"url_sha256": "", "final_url_sha256": "", "etag": "\\"v1\\"", "size": 8}',
 ])
 def test_partial_file_of_unknown_origin_is_restarted(range_server, tmp_path, source):
     dest = tmp_path / "model.onnx"
@@ -328,11 +362,34 @@ def interrupted(server, tmp_path):
     pytest.param(206, b"ddd", {"Content-Range": "bytes 4-7/8"}, id="other Content-Length"),
     pytest.param(416, b"err!", {}, id="416 without size"),
     pytest.param(416, b"", {"Content-Range": "bytes */4"}, id="416 with the size of the partial file"),
+    pytest.param(200, b"dddd", {"Content-Range": "bytes 4-7/8"}, id="range with status 200"),
+    pytest.param(403, b"no", {}, id="refused"),
 ])
 def test_unusable_answer_to_a_range_request_restarts(server, interrupted, status, body, headers):
     _reply_with(server, (status, body, {"Content-Length": len(body), **headers}), WHOLE)
     download_file(server.url, interrupted, progress=False)
     assert [request[0] for request in server.requests] == ["bytes=4-", None]
+    assert interrupted.read_bytes() == PAYLOAD
+
+
+@pytest.mark.parametrize("body, content_range", [
+    (b"dd", "bytes 6-7/8"),
+    (b"ddddEE", "bytes 4-9/10"),
+])
+def test_wrong_range_is_noticed_without_content_length(server, interrupted, body, content_range):
+    _reply_with(server, (206, body, {"Content-Range": content_range}), WHOLE)
+    download_file(server.url, interrupted, progress=False)
+    assert [request[0] for request in server.requests] == ["bytes=4-", None]
+    assert interrupted.read_bytes() == PAYLOAD
+
+
+def test_partial_file_is_kept_if_the_server_is_overloaded(server, interrupted):
+    rest = (206, b"dddd", {"Content-Range": "bytes 4-7/8", "Content-Length": 4})
+    _reply_with(server, (503, b"later", {}), rest)
+    with pytest.raises(AudiokitError, match="503"):
+        download_file(server.url, interrupted, progress=False)
+    download_file(server.url, interrupted, progress=False)
+    assert [request[0] for request in server.requests] == ["bytes=4-", "bytes=4-"]
     assert interrupted.read_bytes() == PAYLOAD
 
 

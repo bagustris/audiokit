@@ -96,7 +96,8 @@ download_file(
 
 Pass `sha256` whenever you can. Without it, every call downloads the file again, and an
 interrupted download is resumed only if the server confirms with a strong `ETag` that the
-file has not changed.
+file has not changed. If the server sends a strong `ETag`, a resume needs the same URL and
+`ETag` with `sha256` too.
 
 ```python
 # Write a segment bridge CSV (sherox/coughkit -> nkululeko)
