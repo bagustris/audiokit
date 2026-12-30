@@ -3,6 +3,7 @@
 import errno
 import hashlib
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -11,7 +12,7 @@ from pathlib import Path
 import pytest
 
 import audiokit
-from audiokit import AudiokitError, download_file
+from audiokit import AudiokitError, _lock, download_file
 
 WAIT = 10  # seconds until a test gives up
 OLD, A, B = b"old model", b"AAAAbbbb", b"CCCCdddd"
@@ -146,6 +147,79 @@ def test_waiting_caller_uses_the_file_that_the_first_one_verified(server, gate, 
     assert [p.name for p in tmp_path.iterdir()] == ["model.onnx"]
 
 
+def test_caller_that_waited_keeps_the_next_one_out(server, gate, tmp_path):
+    dest = tmp_path / "model.onnx"
+    second_gate = _Gate()
+
+    def respond(handler):
+        [gate, second_gate, lambda: None][len(server.requests) - 1]()
+        handler.reply(200, A, {"Content-Length": 8})
+
+    server.respond = respond
+    try:
+        first = _Call(server.url, dest)
+        gate.wait_until_reached()
+        second = _Call(server.url, dest)
+        second.join(0.3)  # it waits for the lock file that the first caller removes
+        gate.opened.set()
+        second_gate.wait_until_reached()
+        third = _Call(server.url, dest)
+        third.join(0.3)
+        assert len(server.requests) == 2
+    finally:
+        second_gate.opened.set()
+    assert [call.finish() for call in (first, second, third)] == [None] * 3
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.filterwarnings("ignore:.*fork:DeprecationWarning")
+def test_forked_child_does_not_keep_the_lock(server, gate, monkeypatch, tmp_path):
+    dest = tmp_path / "model.onnx"
+    lock_file_is_open = threading.Semaphore(0)
+
+    def acquire(fd, _acquire=_lock._acquire):
+        lock_file_is_open.release()
+        return _acquire(fd)
+
+    def respond(handler):
+        gate()
+        handler.reply(200, A, {"Content-Length": 8})
+
+    monkeypatch.setattr(_lock, "_acquire", acquire)
+    server.respond = respond
+    calls = [_Call(server.url, dest) for _ in range(3)]
+    gate.wait_until_reached()
+    for _ in calls:
+        assert lock_file_is_open.acquire(timeout=WAIT)
+    child = os.fork()  # inherits the open lock file of all three
+    if child == 0:
+        signal.pause()
+        os._exit(0)
+    try:
+        gate.opened.set()
+        assert [call.finish() for call in calls] == [None] * 3
+    finally:
+        os.kill(child, signal.SIGKILL)
+        os.waitpid(child, 0)
+
+
+def test_waiting_caller_lets_other_greenlets_run(monkeypatch, tmp_path):
+    """With gevent, the caller that has the lock can only go on during ``time.sleep``."""
+    holder = _lock.file_lock(tmp_path / "lock")
+    assert holder.__enter__()
+    monkeypatch.setattr("audiokit._lock.time.sleep", lambda _: holder.__exit__(None, None, None))
+    result = []
+
+    def wait():
+        with _lock.file_lock(tmp_path / "lock") as locked:
+            result.append(locked)
+
+    thread = threading.Thread(target=wait, daemon=True)
+    thread.start()
+    thread.join(WAIT)
+    assert result == [True]
+
+
 def test_processes_wait_for_each_other(server, gate, tmp_path):
     dest = tmp_path / "model.onnx"
 
@@ -195,6 +269,23 @@ def test_failed_replacement_keeps_the_existing_file_and_releases_the_lock(server
     assert _Call(server.url, dest).finish() is None
     assert dest.read_bytes() == A
     assert [p.name for p in tmp_path.iterdir()] == ["model.onnx"]
+
+
+def test_lock_file_of_another_user(server, monkeypatch, tmp_path):
+    dest = tmp_path / "model.onnx"
+    lock_file = tmp_path / ".model.onnx.lock"
+    lock_file.touch()
+
+    def open_(path, *args, _open=os.open, **kwargs):
+        if path == lock_file:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return _open(path, *args, **kwargs)
+
+    monkeypatch.setattr("audiokit._lock.os.open", open_)
+    server.respond = lambda handler: handler.reply(200, A, {"Content-Length": 8})
+    download_file(server.url, dest, progress=False)
+    assert dest.read_bytes() == A
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".model.onnx.lock", "model.onnx"]
 
 
 def test_file_system_without_locks(server, gate, monkeypatch, tmp_path):
