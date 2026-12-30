@@ -61,33 +61,32 @@ def energy_vad(
     min_samples = round(sr * min_len)
     tolerance = round(0.01 * sr)
 
-    start = 0
+    onset = 0
     in_event = False
     below_counter = 0
 
-    def _commit(end_inclusive: int, start_idx: int) -> None:
-        if end_inclusive + 1 - start_idx - 2 * pad > min_samples:
-            seg_end = end_inclusive + 1
-            segments.append((start_idx, seg_end))
-            mask[start_idx:seg_end] = True
+    def _commit(onset: int, end: int) -> None:
+        """Add the event from ``onset`` to ``end`` (inclusive) with its padding."""
+        if end + 1 - onset > min_samples:
+            seg_start = max(onset - pad, 0)
+            seg_end = min(end + pad + 1, len(x))
+            segments.append((seg_start, seg_end))
+            mask[seg_start:seg_end] = True
 
     for i, power in enumerate(signal_power):
         if in_event:
             if power < th_low:
                 below_counter += 1
                 if below_counter > tolerance:
-                    end = i + pad if (i + pad < len(x)) else len(x) - 1
                     in_event = False
-                    _commit(end, start)
-            elif i == len(x) - 1:
-                in_event = False
-                _commit(i, start)
+                    _commit(onset, i)
             else:
                 below_counter = 0
-        else:
-            if power > th_high:
-                start = i - pad if (i - pad >= 0) else 0
-                in_event = True
-                below_counter = 0
+        elif power > th_high:
+            onset = i
+            in_event = True
+            below_counter = 0
+    if in_event:  # ends as if silence followed
+        _commit(onset, len(x) - below_counter + tolerance)
 
     return segments, mask

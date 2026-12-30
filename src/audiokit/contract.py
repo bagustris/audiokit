@@ -12,6 +12,7 @@ Usage::
 """
 
 import json
+import re
 import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -117,7 +118,7 @@ class FeatureContract:
 
     def to_json(self, path: "Path | str") -> None:
         """Serialise the contract as JSON."""
-        Path(path).write_text(json.dumps(self.to_dict(), indent=2))
+        Path(path).write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
 
 
     def to_toml(self, path: "Path | str") -> None:
@@ -131,7 +132,7 @@ def read_contract(path: "Path | str") -> FeatureContract:
     Extension .toml -> parsed as TOML; everything else -> JSON.
     """
     path = Path(path)
-    raw = path.read_text()
+    raw = path.read_text(encoding="utf-8")
     if path.suffix == ".toml":
         if _toml is None:
             raise AudiokitError(
@@ -152,16 +153,23 @@ def _write_toml(data: dict, path: Path) -> None:
             lines.append(_toml_value_line(key, value))
     for key, value in data.items():
         if isinstance(value, dict):
-            lines.append(f"\n[{key}]")
+            lines.append(f"\n[{_toml_key(key)}]")
             for k, v in value.items():
                 lines.append(_toml_value_line(k, v))
-    path.write_text("\n".join(lines) + "\n")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _toml_key(key: str) -> str:
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else _toml_value(key)
+
+
+def _toml_value(value: object) -> str:
+    # JSON is valid TOML here, except for its surrogate escapes and a raw DEL.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def _toml_value_line(key: str, value: object) -> str:
-    if isinstance(value, bool):
-        return f'{key} = {"true" if value else "false"}'
-    return f'{key} = {json.dumps(value)}'
+    return f"{_toml_key(key)} = {_toml_value(value)}"
 
 
 __all__ = [

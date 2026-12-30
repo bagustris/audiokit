@@ -1,5 +1,8 @@
 import functools
+import hashlib
 import http.server
+import re
+import socket
 import tarfile
 import threading
 
@@ -69,6 +72,117 @@ def test_download_bad_url_raises():
     with pytest.raises(AudiokitError):
         download_file("http://127.0.0.1:1/nope.bin", "/tmp/audiokit_should_not_exist.bin",
                       progress=False)
+
+
+class _RangeHandler(http.server.BaseHTTPRequestHandler):
+    """Serves ``server.payload`` with ``Range`` support, at most ``server.limit`` bytes at a time."""
+
+    def do_GET(self):
+        self.server.ranges.append(self.headers.get("Range"))
+        data, size = self.server.payload, len(self.server.payload)
+        start = int(re.search(r"\d+", self.headers.get("Range", "0"))[0])
+        if start and start >= size:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(206 if start else 200)
+        if start:
+            self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
+        self.send_header("Content-Length", str(size - start))
+        self.end_headers()
+        self.wfile.write(data[start:start + self.server.limit])  # then the connection closes
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def range_server():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+    server.payload, server.limit, server.ranges = bytes(range(256)) * 800, 10**9, []
+    server.url = f"http://127.0.0.1:{server.server_address[1]}/model.onnx"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_download_that_ends_early_is_an_error_and_can_be_resumed(range_server, tmp_path):
+    dest = tmp_path / "model.onnx"
+    range_server.limit = 100_000
+    with pytest.raises(AudiokitError, match="received 100000 of 204800 bytes"):
+        download_file(range_server.url, dest, progress=False)
+    assert not dest.exists()
+
+    range_server.limit = 10**9
+    download_file(range_server.url, dest, progress=False)
+    assert dest.read_bytes() == range_server.payload
+    assert range_server.ranges == [None, "bytes=100000-"]
+    assert [p.name for p in tmp_path.iterdir()] == ["model.onnx"]
+
+
+def test_download_failure_keeps_the_existing_file(range_server, tmp_path):
+    dest = tmp_path / "model.onnx"
+    dest.write_bytes(b"old model")
+    range_server.limit = 10
+    with pytest.raises(AudiokitError, match="incomplete"):
+        download_file(range_server.url, dest, progress=False)
+    assert dest.read_bytes() == b"old model"
+
+
+def test_complete_file_is_not_downloaded_again(range_server, tmp_path):
+    dest = tmp_path / "model.onnx"
+    dest.write_bytes(range_server.payload)
+    download_file(range_server.url, dest, progress=False)
+    assert range_server.ranges == ["bytes=204800-"]          # answered with 416
+    assert dest.read_bytes() == range_server.payload
+
+
+def test_partial_file_of_an_earlier_version_at_dest_is_replaced(range_server, tmp_path):
+    dest = tmp_path / "model.onnx"
+    dest.write_bytes(range_server.payload[:1000])
+    download_file(range_server.url, dest, progress=False)
+    assert dest.read_bytes() == range_server.payload
+
+
+def test_complete_partial_file_is_only_moved(range_server, tmp_path):
+    part = tmp_path / "model.onnx.part"                      # stopped before the rename
+    part.write_bytes(range_server.payload)
+    download_file(range_server.url, tmp_path / "model.onnx", progress=False)
+    assert range_server.ranges == ["bytes=204800-"]
+    assert (tmp_path / "model.onnx").read_bytes() == range_server.payload
+    assert not part.exists()
+
+
+def test_partial_file_longer_than_the_new_one_is_restarted(range_server, tmp_path):
+    (tmp_path / "model.onnx.part").write_bytes(b"x" * 300_000)
+    download_file(range_server.url, tmp_path / "model.onnx", progress=False)
+    assert (tmp_path / "model.onnx").read_bytes() == range_server.payload
+
+
+def test_resumed_file_with_wrong_hash_can_be_downloaded_again(range_server, tmp_path):
+    dest = tmp_path / "model.onnx"
+    sha256 = hashlib.sha256(range_server.payload).hexdigest()
+    (tmp_path / "model.onnx.part").write_bytes(b"other version")
+    with pytest.raises(AudiokitError, match="SHA-256 mismatch for .*model.onnx: "):
+        download_file(range_server.url, dest, sha256=sha256, progress=False)
+    assert not list(tmp_path.iterdir())
+    download_file(range_server.url, dest, sha256=sha256, progress=False)
+    assert dest.read_bytes() == range_server.payload
+
+
+def test_stalled_connection_times_out(monkeypatch, tmp_path):
+    monkeypatch.setattr("audiokit.download._TIMEOUT", 0.2)
+    with socket.create_server(("127.0.0.1", 0)) as server:   # never answers
+        url = f"http://127.0.0.1:{server.getsockname()[1]}/model.onnx"
+        with pytest.raises(AudiokitError, match="timed out"):
+            download_file(url, tmp_path / "model.onnx", progress=False)
 
 
 def test_safe_tar_members_filters_traversal(tmp_path):

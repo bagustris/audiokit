@@ -33,11 +33,12 @@ def render_mic_level(chunk, prefix: str = "  ", suffix: str = "") -> None:
 def run_cli(impl: Callable[[], None]) -> None:
     """Run a CLI entrypoint, mapping library exceptions to exit codes.
 
-    ``AudiokitError`` → exit 1; ``KeyboardInterrupt`` → exit 130.
+    ``AudiokitError`` → message on stderr, exit 1; ``KeyboardInterrupt`` → exit 130.
     """
     try:
         impl()
-    except AudiokitError:
+    except AudiokitError as exc:
+        print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(130)

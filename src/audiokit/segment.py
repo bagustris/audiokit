@@ -88,7 +88,8 @@ def read_segments_csv(path: "Path | str") -> List[Dict[str, Union[str, float]]]:
     """Read a segment CSV written by ``write_segments_csv``.
 
     Returns a list of dicts with the same keys as the header.
-    Float columns (start, end) are parsed back to float.
+    Float columns (start, end) are parsed back to float; ``AudiokitError`` is
+    raised if one is missing or not a number.
     """
     path = Path(path)
     if not path.exists():
@@ -107,8 +108,11 @@ def read_segments_csv(path: "Path | str") -> List[Dict[str, Union[str, float]]]:
                 if col in float_cols:
                     try:
                         parsed[col] = float(val)
-                    except ValueError:
-                        parsed[col] = val
+                    except (TypeError, ValueError) as exc:
+                        raise AudiokitError(
+                            f"{path}, line {reader.line_num}: '{col}' must be a number, "
+                            + (f"got '{val}'" if val else "but it is missing")
+                        ) from exc
                 else:
                     parsed[col] = val
             result.append(parsed)

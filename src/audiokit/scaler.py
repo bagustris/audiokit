@@ -146,6 +146,12 @@ def _validate_standard_scaler_params(params: Dict[str, object]) -> tuple[object,
     mean = params.get("mean_")
     scale = params.get("scale_")
     n_features = params.get("n_features")
+    # sklearn has no scale_ without with_std, and no mean_ either if with_mean is off too.
+    if params.get("with_std") is False:
+        if mean is None and params.get("with_mean") is False and n_features is not None:
+            mean = np.zeros(int(n_features))
+        if scale is None and mean is not None:
+            scale = np.ones(np.shape(mean))
     if mean is None or scale is None:
         raise AudiokitError(
             "Standard scaler JSON must contain both 'mean_' and 'scale_'."

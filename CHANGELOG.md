@@ -11,8 +11,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `render_mic_level` accepts an optional `suffix`, shown after the energy value
   (e.g. a running event count).
 - Tests for `render_mic_level`.
+- `read_wav(..., channels="mix")` averages the channels of a stereo file, and
+  `channels="first"` takes the first one. The default is still an error.
+
+### Changed
+- `download_file` writes to `<dest>.part` and moves it to `dest` when it is complete
+  and its SHA-256 matches, so an existing `dest` is always a whole file. A partial
+  file that an earlier version left at `dest` is downloaded again when
+  `download_file` is called; if your code skips existing files, delete it once.
+- `read_segments_csv` raises `AudiokitError` with the line number when `start` or
+  `end` is missing (was a `TypeError`) or not a number (was returned as text).
+- `create_manifest` leaves out a `manifest.json` directly in the directory. It listed
+  the manifest of the previous run, so that verification failed after a second run.
 
 ### Fixed
+- `download_file` reported success when the connection ended early and no `sha256`
+  was given, waited forever on a stalled connection (now 60 s), and downloaded a
+  complete file again when the server supports `Range`.
+- `energy_vad` lost many events that were still going on at the end of the signal,
+  and short ones near the start or end.
+- `run_cli` prints the error message to stderr before it exits with 1.
+- `FeatureContract.to_toml` wrote files that could not be read, or were read
+  differently, for names with dots, spaces or characters outside ASCII.
+- `scaler_from_json` reads a `StandardScaler` with `with_std=False`.
 - `render_mic_level` draws its bar with ASCII `#` instead of `█`, which raised
   `UnicodeEncodeError` on cp932, cp1252, and ASCII stdouts and could be drawn
   double-width by CJK terminals.

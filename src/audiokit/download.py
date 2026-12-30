@@ -6,6 +6,7 @@ Progress is written to stderr and can be silenced with ``progress=False``.
 """
 
 import hashlib
+import os
 import sys
 import tarfile
 import urllib.error
@@ -14,6 +15,8 @@ from pathlib import Path
 from typing import Iterator
 
 from .errors import AudiokitError
+
+_TIMEOUT = 60  # seconds without any data
 
 
 def verify_sha256(path: "Path | str", expected: str) -> bool:
@@ -54,70 +57,94 @@ def download_file(
     sha256: str = "",
     progress: bool = True,
 ) -> None:
-    """Download ``url`` to ``dest``, resuming a partial file when possible.
+    """Download ``url`` to ``dest``, resuming a partial download when possible.
 
-    Supports ``http(s)://`` and ``file://`` URLs. If a partial file exists at
-    ``dest``, an HTTP ``Range`` request is attempted; servers that ignore it
-    (returning ``200`` instead of ``206``) trigger a clean restart.
+    Supports ``http(s)://`` and ``file://`` URLs. The data goes to
+    ``<dest>.part``, which becomes ``dest`` only when it is complete, so an
+    existing ``dest`` is always a whole file. A later call resumes the partial
+    file with an HTTP ``Range`` request; servers that ignore it (returning
+    ``200`` instead of ``206``) trigger a clean restart.
 
-    When *sha256* is provided the digest of the file is verified after
-    download; ``AudiokitError`` is raised on mismatch.
+    When *sha256* is provided the digest of the file is verified before it is
+    moved to ``dest``, and an existing ``dest`` that matches is not downloaded
+    again. Without it, that needs a server that supports ``Range`` and reports
+    the size of the existing file.
 
-    Raises ``AudiokitError`` on failure.
+    Raises ``AudiokitError`` on failure, also if the connection stalls or the
+    transfer ends early.
     """
     dest = Path(dest)
-    existing_size = dest.stat().st_size if dest.exists() else 0
-    if _existing_file_is_valid(dest, existing_size, sha256):
+    part = dest.with_name(dest.name + ".part")
+    if sha256 and verify_sha256(dest, sha256):
         return
 
     try:
-        existing_size = _download_response(url, dest, existing_size, progress)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 416 and existing_size > 0:
-            _restart_download(url, dest, sha256, progress)
+        if not sha256 and not part.exists() and _is_complete(url, dest):
             return
-        raise AudiokitError(f"Download failed: {exc}") from exc
+        _download_to(part, url, progress)
+        _raise_if_hash_mismatch(part, dest, sha256)
+        os.replace(part, dest)
+    except AudiokitError:
+        raise
     except Exception as exc:  # noqa: BLE001
         raise AudiokitError(f"Download failed: {exc}") from exc
 
-    _raise_if_hash_mismatch(dest, sha256)
 
-
-def _existing_file_is_valid(dest: Path, existing_size: int, sha256: str) -> bool:
-    return bool(sha256 and existing_size and verify_sha256(dest, sha256))
-
-
-def _download_response(url: str, dest: Path, existing_size: int, progress: bool) -> int:
+def _open(url: str, start: int):  # noqa: ANN202
     req = urllib.request.Request(url)
-    if existing_size > 0:
-        req.add_header("Range", f"bytes={existing_size}-")
+    if start > 0:
+        req.add_header("Range", f"bytes={start}-")
+    return urllib.request.urlopen(req, timeout=_TIMEOUT)  # noqa: S310 - explicit scheme support
 
-    with urllib.request.urlopen(req) as response:  # noqa: S310 - explicit scheme support
-        existing_size = _normalise_existing_size(response, existing_size)
-        total_size = _total_size(response)
-        _write_response(response, dest, existing_size, total_size, progress)
+
+def _is_complete(url: str, dest: Path) -> bool:
+    """Return ``True`` if the server has nothing after the end of ``dest``."""
+    size = dest.stat().st_size if dest.exists() else 0
+    if not size or url.startswith("file:"):
+        return False
+    try:
+        with _open(url, size):
+            return False
+    except urllib.error.HTTPError as exc:
+        return exc.code == 416 and _total_size(exc.headers) == size
+
+
+def _download_to(part: Path, url: str, progress: bool) -> None:
+    start = part.stat().st_size if part.exists() else 0
+    try:
+        response = _open(url, start)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 416 or not start:
+            raise
+        if _total_size(exc.headers) == start:
+            return  # nothing is missing
+        start = 0
+        response = _open(url, start)
+
+    with response:
+        if getattr(response, "status", None) != 206:
+            start = 0
+        total_size = _total_size(response.headers)
+        _write_response(response, part, start, total_size, progress)
         _finish_progress(progress, total_size)
-    return existing_size
+    received = part.stat().st_size
+    if total_size > 0 and received != total_size:
+        raise AudiokitError(
+            f"Download incomplete: received {received} of {total_size} bytes "
+            f"for {url}. Run it again to resume."
+        )
 
 
-def _normalise_existing_size(response, existing_size: int) -> int:  # noqa: ANN001
-    status = getattr(response, "status", None)
-    if existing_size > 0 and (status is None or status != 206):
-        return 0
-    return existing_size
+def _total_size(headers) -> int:  # noqa: ANN001
+    """Size of the whole file, or 0 if the server does not tell."""
+    size = headers.get("Content-Range", "").split("/")[-1] or headers.get("Content-Length", "")
+    return int(size) if size.isdigit() else 0
 
 
-def _total_size(response) -> int:  # noqa: ANN001
-    if "Content-Range" in response.headers:
-        return int(response.headers["Content-Range"].split("/")[-1])
-    return int(response.headers.get("Content-Length", 0))
-
-
-def _write_response(response, dest: Path, existing_size: int, total_size: int, progress: bool) -> None:  # noqa: ANN001
-    mode = "ab" if existing_size > 0 else "wb"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with dest.open(mode) as f:
-        downloaded = existing_size
+def _write_response(response, part: Path, start: int, total_size: int, progress: bool) -> None:  # noqa: ANN001
+    part.parent.mkdir(parents=True, exist_ok=True)
+    with part.open("ab" if start > 0 else "wb") as f:
+        downloaded = start
         while True:
             chunk = response.read(8192)
             if not chunk:
@@ -141,17 +168,13 @@ def _finish_progress(progress: bool, total_size: int) -> None:
         sys.stderr.flush()
 
 
-def _restart_download(url: str, dest: Path, sha256: str, progress: bool) -> None:
-    dest.unlink(missing_ok=True)
-    download_file(url, dest, sha256=sha256, progress=progress)
-
-
-def _raise_if_hash_mismatch(dest: Path, sha256: str) -> None:
+def _raise_if_hash_mismatch(part: Path, dest: Path, sha256: str) -> None:
     if not sha256:
         return
-    ok, got = _sha256_check(dest, sha256)
+    ok, got = _sha256_check(part, sha256)
     if ok:
         return
+    part.unlink()  # resuming it could never succeed
     raise AudiokitError(
         f"SHA-256 mismatch for {dest}: expected {sha256}, got {got}"
     )
