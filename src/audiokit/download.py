@@ -11,9 +11,11 @@ import sys
 import tarfile
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Iterator
 
+from ._lock import file_lock
 from .errors import AudiokitError
 
 _TIMEOUT = 60  # seconds without any data
@@ -70,24 +72,43 @@ def download_file(
     again. Without it, that needs a server that supports ``Range`` and reports
     the size of the existing file.
 
+    Calls for the same ``dest``, from any thread or process, run one after the
+    other.
+
     Raises ``AudiokitError`` on failure, also if the connection stalls or the
     transfer ends early.
     """
     dest = Path(dest)
-    part = dest.with_name(dest.name + ".part")
     if sha256 and verify_sha256(dest, sha256):
         return
 
     try:
-        if not sha256 and not part.exists() and _is_complete(url, dest):
-            return
-        _download_to(part, url, progress)
-        _raise_if_hash_mismatch(part, dest, sha256)
-        os.replace(part, dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(dest.with_name(f".{dest.name}.lock")) as locked:
+            if locked:
+                _download_and_publish(url, dest.with_name(dest.name + ".part"), dest, sha256, progress)
+                return
+            # Without a lock, nobody else may know the partial file, so it can't be resumed.
+            part = dest.with_name(f"{dest.name}.{uuid.uuid4().hex}.part")
+            try:
+                _download_and_publish(url, part, dest, sha256, progress)
+            finally:
+                part.unlink(missing_ok=True)
     except AudiokitError:
         raise
     except Exception as exc:  # noqa: BLE001
         raise AudiokitError(f"Download failed: {exc}") from exc
+
+
+def _download_and_publish(url: str, part: Path, dest: Path, sha256: str, progress: bool) -> None:
+    """Download to ``part``, which no other caller may use, and move it to ``dest``."""
+    if sha256 and verify_sha256(dest, sha256):
+        return  # another caller downloaded it while this one waited
+    if not sha256 and not part.exists() and _is_complete(url, dest):
+        return
+    _download_to(part, url, progress)
+    _raise_if_hash_mismatch(part, dest, sha256)
+    os.replace(part, dest)
 
 
 def _open(url: str, start: int):  # noqa: ANN202
@@ -142,7 +163,6 @@ def _total_size(headers) -> int:  # noqa: ANN001
 
 
 def _write_response(response, part: Path, start: int, total_size: int, progress: bool) -> None:  # noqa: ANN001
-    part.parent.mkdir(parents=True, exist_ok=True)
     with part.open("ab" if start > 0 else "wb") as f:
         downloaded = start
         while True:

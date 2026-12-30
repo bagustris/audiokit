@@ -17,7 +17,7 @@ def http_server(tmp_path):
     """Serve ``tmp_path`` over HTTP on an ephemeral port. Yields (base_url, dir)."""
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(tmp_path))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     host, port = server.server_address
     try:
@@ -103,7 +103,7 @@ def range_server():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
     server.payload, server.limit, server.ranges = bytes(range(256)) * 800, 10**9, []
     server.url = f"http://127.0.0.1:{server.server_address[1]}/model.onnx"
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     try:
         yield server

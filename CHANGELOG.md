@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `download_file` reported success when the connection ended early and no `sha256`
   was given, waited forever on a stalled connection (now 60 s), and downloaded a
   complete file again when the server supports `Range`.
+- `download_file` could damage a file that another thread or process had just
+  verified and moved to the same `dest`. Calls for the same `dest` now run one after
+  the other, with a lock file `.<name>.lock` next to it that is removed at the end.
 - `energy_vad` lost many events that were still going on at the end of the signal,
   and short ones near the start or end.
 - `run_cli` prints the error message to stderr before it exits with 1.

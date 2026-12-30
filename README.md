@@ -137,6 +137,7 @@ uv run --with pytest pytest -q       # all offline & deterministic
 |------|--------|
 | `test_io.py` | round-trip chunked read, resample-on-read, duration, mono enforcement, `channels` option, `resample`, `pipe_stream` EOF + padding |
 | `test_download.py` | fresh HTTP download, resume, truncated and stalled transfers, restart when server ignores `Range`, bad-URL error, tar traversal filtering, SHA-256 verification |
+| `test_download_concurrent.py` | threads and processes that download to the same `dest`, killed process, failed move, file system without locks |
 | `test_integrity.py` | manifest creation and integrity verification |
 | `test_contract.py` | feature-contract read/write and model-feature-name validation |
 | `test_segment.py` | segment CSV read/write and audformat-style index conversion |
