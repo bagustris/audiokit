@@ -61,6 +61,25 @@ def test_scaler_to_json_and_back(tmp_path):
     assert loaded.with_std is True
 
 
+@pytest.mark.parametrize("with_mean", [True, False])
+@pytest.mark.parametrize("with_std", [True, False])
+def test_round_trip_of_all_options(tmp_path, with_mean, with_std):
+    # What sklearn's StandardScaler sets: no scale_ without with_std, and no mean_ without both.
+    class StandardScaler:
+        mean_ = np.array([1.0, 2.0]) if with_mean or with_std else None
+        scale_ = np.array([0.5, 4.0]) if with_std else None
+        var_ = np.array([0.25, 16.0]) if with_std else None
+        n_features_in_ = 2
+
+    scaler = StandardScaler()
+    scaler.with_mean, scaler.with_std = with_mean, with_std
+    p = tmp_path / "scaler.json"
+    scaler_to_json(scaler, p)
+    x = np.array([[3.0, 8.0]])
+    expected = (x - (scaler.mean_ if with_mean else 0)) / (scaler.scale_ if with_std else 1)
+    np.testing.assert_allclose(scaler_from_json(p).transform(x), expected)
+
+
 def test_scaler_from_json_unsupported_type_raises(tmp_path):
     p = tmp_path / "bad.json"
     with open(p, "w") as f:

@@ -1,6 +1,7 @@
 """Tests for audiokit.integrity (Priority 2 — model integrity verification)."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -49,6 +50,17 @@ def test_create_manifest_skips_hidden(tmp_path):
     manifest = create_manifest(tmp_path)
     assert ".hidden" not in manifest["files"]
     assert "visible.bin" in manifest["files"]
+
+
+def test_create_manifest_twice(tmp_path):
+    (tmp_path / "model.onnx").write_bytes(b"fake onnx content")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "manifest.json").write_text("{}")       # not ours
+    for _ in range(2):
+        manifest = create_manifest(tmp_path)
+        assert sorted(manifest["files"]) == ["model.onnx", str(Path("sub", "manifest.json"))]
+        (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+        assert verify_integrity(tmp_path / "manifest.json", tmp_path)
 
 
 def test_verify_integrity_ok(tmp_path):

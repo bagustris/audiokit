@@ -53,11 +53,15 @@ def create_manifest(
     """Walk *root_dir*, compute SHA-256 for every file, return a manifest dict.
 
     The returned dict can be serialised with ``json.dump`` to create a
-    ``manifest.json`` that ``verify_integrity`` later consumes.
+    ``manifest.json`` that ``verify_integrity`` later consumes. Hidden files and
+    a ``manifest.json`` directly in *root_dir* are left out: that is the manifest
+    of an earlier run, which will be overwritten.
     """
     root = Path(root_dir)
     files: Dict[str, dict] = {}
     for path in sorted(root.rglob("*")):
+        if path == root / "manifest.json":
+            continue
         if path.is_file() and not path.name.startswith("."):
             rel = str(path.relative_to(root))
             files[rel] = {

@@ -6,7 +6,7 @@ import sys
 import numpy as np
 import pytest
 
-from audiokit import render_mic_level
+from audiokit import AudiokitError, render_mic_level, run_cli
 
 LOUD = np.ones(10) * 0.05  # RMS 0.05 -> 25 bar characters
 
@@ -62,3 +62,24 @@ def test_line_stays_within_terminal_width(columns, capsys, cols):
     out = capsys.readouterr().out
     assert out.startswith("\r")
     assert len(out) - 1 == cols - 1
+
+
+def test_run_cli_prints_the_error(capsys):
+    def impl():
+        raise AudiokitError("Audio must be mono")
+
+    with pytest.raises(SystemExit) as exc:
+        run_cli(impl)
+    assert exc.value.code == 1
+    out, err = capsys.readouterr()
+    assert (out, err) == ("", "error: Audio must be mono\n")
+
+
+def test_run_cli_ctrl_c(capsys):
+    def impl():
+        raise KeyboardInterrupt
+
+    with pytest.raises(SystemExit) as exc:
+        run_cli(impl)
+    assert exc.value.code == 130
+    assert capsys.readouterr() == ("", "")

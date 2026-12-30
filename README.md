@@ -9,8 +9,8 @@ each currently re-implement on their own.
 This package is the concrete first step from
 [`cross_repo_analysis.md`](../cross_repo_analysis.md) §4(B): extract **only** the
 mechanical, task-neutral code into one tested library, so the other repos can
-later depend on it instead of duplicating it. **No other repository has been
-modified** — audiokit stands alone and passes its own test suite first.
+depend on it instead of duplicating it. sherox already does, for resampling and safe
+tar extraction.
 
 > Scope guardrail: audiokit holds *plumbing only*. Task logic (cough classifier,
 > sherpa-onnx/NeMo engines, nkululeko feature extractors) stays in its home repo.
@@ -48,12 +48,12 @@ from audiokit import (
 
 | Module | Function/Class | What it does | Seeded from |
 |--------|----------------|--------------|-------------|
-| `audiokit.io` | `read_wav` | Stream a **mono** file as float32 chunks; resamples once (no block artifacts) when rates differ | sherox `audio.py` |
+| `audiokit.io` | `read_wav` | Stream a file as mono float32 chunks; resamples once (no block artifacts) when rates differ. Stereo is an error unless `channels="mix"` or `"first"` | sherox `audio.py` |
 | | `wav_duration` | Duration in seconds without decoding | sherox |
 | | `resample` | Polyphase Kaiser (β=14, ~90 dB) resample; linear fallback | sherox |
 | | `mic_stream` | Callback+queue microphone capture (needs `[mic]`) | sherox |
 | | `pipe_stream` | Raw 16-bit PCM from a stream/stdin → float32 chunks (injectable for tests) | sherox |
-| `audiokit.download` | `download_file` | `http(s)://`/`file://` download with resume + optional SHA-256 verification | sherox `utils.py` + Priority 2 |
+| `audiokit.download` | `download_file` | `http(s)://`/`file://` download with resume + optional SHA-256 verification; `dest` appears only when complete (`<dest>.part` until then) | sherox `utils.py` + Priority 2 |
 | | `sha256_of` / `verify_sha256` | File digest helpers used by model integrity manifests | Priority 2 |
 | | `safe_tar_members` | Path-traversal-safe tar member filter (`filter="data"` for Py<3.12) | sherox |
 | `audiokit.integrity` | `create_manifest` / `verify_integrity` | Shared manifest format for model/fixture integrity | Priority 2 / §7.5 |
@@ -64,7 +64,7 @@ from audiokit import (
 | `audiokit.snr` | `SNREstimator` / `estimate_snr` | Percentile log-energy SNR (general; no segmentation needed) | nkululeko `estimate_snr.py` |
 | | `compute_snr` | Mask-based RMS(event)/RMS(background) SNR via `energy_vad` | coughkit `compute_SNR` |
 | `audiokit.cli` | `render_mic_level` | In-place RMS level bar for mic feedback | sherox |
-| | `run_cli` | Map `AudiokitError`→exit 1, `KeyboardInterrupt`→exit 130 | sherox |
+| | `run_cli` | Map `AudiokitError`→message on stderr + exit 1, `KeyboardInterrupt`→exit 130 | sherox |
 
 ## Examples
 
@@ -128,21 +128,22 @@ contract.validate_model_feature_names(["mfcc0", "mfcc1", "zcr"])
 ## Tests
 
 ```bash
-uv run --with pytest pytest -q       # 78 tests, all offline & deterministic
+uv run --with pytest pytest -q       # all offline & deterministic
 ```
 
 `tests/` (all self-contained — no network, no microphone, no external models):
 
 | File | Covers |
 |------|--------|
-| `test_io.py` | round-trip chunked read, resample-on-read, duration, mono enforcement, `resample`, `pipe_stream` EOF + padding |
-| `test_download.py` | fresh HTTP download, restart when server ignores `Range`, bad-URL error, tar traversal filtering, SHA-256 verification |
+| `test_io.py` | round-trip chunked read, resample-on-read, duration, mono enforcement, `channels` option, `resample`, `pipe_stream` EOF + padding |
+| `test_download.py` | fresh HTTP download, resume, truncated and stalled transfers, restart when server ignores `Range`, bad-URL error, tar traversal filtering, SHA-256 verification |
 | `test_integrity.py` | manifest creation and integrity verification |
 | `test_contract.py` | feature-contract read/write and model-feature-name validation |
 | `test_segment.py` | segment CSV read/write and audformat-style index conversion |
 | `test_scaler.py` | `NumpyStandardScaler` and scaler JSON export/load |
 | `test_testing.py` | shared synthetic audio fixture factories |
-| `test_vad.py` | single-burst detection, empty signal, pure silence, segment/mask consistency |
+| `test_vad.py` | single-burst detection, events at the start and end, empty signal, pure silence, segment/mask consistency |
+| `test_cli.py` | mic level bar, `run_cli` messages and exit codes |
 | `test_snr.py` | high-SNR positive, silence→0, short-signal guard, event-over-background, no-event→0 |
 | `test_package.py` | version string and complete public-API export |
 
@@ -155,11 +156,11 @@ unit-tested; `download_file` is exercised against a local threaded HTTP server.
 - [x] Core modules (`io`, `download`, `vad`, `snr`, `cli`) + `errors`.
 - [x] Priority 2 shared infrastructure: SHA-256 download verification, integrity manifests, shared synthetic-audio test factories.
 - [x] Priority 3 bridge infrastructure: feature contracts, audformat-compatible segment CSV, scaler JSON serialisation/runtime loader.
-- [x] 78 passing tests; deterministic and offline.
+- [x] Test suite; deterministic and offline.
 - [ ] Integrate **coughkit** with audiokit: delegate `segment_cough` / `compute_SNR`
   to `energy_vad` / `compute_snr`, then add feature-contract-aware model loading.
-- [ ] Integrate **sherox** with audiokit: delegate `audio._resample` and
-  `utils.safe_tar_members`, then add model integrity checks and segment CSV export.
+- [x] Integrate **sherox** with audiokit: `audio._resample` and `utils.safe_tar_members`.
+- [ ] Let **sherox** use `download_file`, and add model integrity checks.
 - [ ] Integrate **nkululeko** with audiokit: reuse `SNREstimator`, add external
   segment CSV ingestion, and use scaler JSON helpers for portable bundles.
 

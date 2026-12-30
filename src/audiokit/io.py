@@ -88,36 +88,48 @@ def read_wav(
     path: str,
     target_sr: int = 16000,
     chunk_size: float = 0.16,
+    channels: str = "error",
 ) -> Generator[np.ndarray, None, None]:
-    """Read a mono audio file and yield float32 chunks of ``chunk_size`` seconds.
+    """Read an audio file and yield mono float32 chunks of ``chunk_size`` seconds.
 
     When the file's sample rate matches ``target_sr``, audio is streamed
     directly without loading the full file into RAM. When resampling is
     required, the file is loaded once and resampled with ``resample`` before
     chunking, avoiding boundary artifacts that block-wise resampling causes.
 
-    Raises ``AudiokitError`` if the file is not mono.
+    ``channels`` says what to do with a file that is not mono: ``"error"``
+    raises ``AudiokitError``, ``"mix"`` averages the channels, and ``"first"``
+    takes the first one.
     """
+    if channels not in ("error", "mix", "first"):
+        raise ValueError(f"channels must be 'error', 'mix' or 'first', not {channels!r}.")
     _sf = _require_soundfile()
     with _sf.SoundFile(path) as f:
-        if f.channels != 1:
+        if f.channels != 1 and channels == "error":
             raise AudiokitError(
                 f"Expected mono audio, got {f.channels} channels. "
                 f"Convert with: ffmpeg -i <in> -ar {target_sr} -ac 1 out.wav"
             )
+
+        def _read(frames: int = -1) -> np.ndarray:
+            data = f.read(frames=frames, dtype="float32")
+            if data.ndim == 1:
+                return data
+            return data.mean(axis=1) if channels == "mix" else data[:, 0].copy()
+
         orig_sr = f.samplerate
         chunk_frames = int(target_sr * chunk_size)
 
         if orig_sr == target_sr:
             while True:
-                block = f.read(frames=chunk_frames, dtype="float32")
+                block = _read(chunk_frames)
                 if len(block) == 0:
                     break
                 yield block
             return
 
         # Rates differ: load full file, resample once, then chunk.
-        data = f.read(dtype="float32")
+        data = _read()
 
     data = resample(data, orig_sr, target_sr)
     offset = 0

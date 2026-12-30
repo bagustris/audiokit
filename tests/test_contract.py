@@ -113,3 +113,17 @@ class TestFeatureContract:
         assert loaded.groups == {"mfcc": 2, "zcr": 1}
         assert loaded.producing_tool == "test"
         assert loaded.resolve_names() == ["mfcc0", "mfcc1", "zcr0"]
+
+    @pytest.mark.parametrize("name", [
+        "mfcc.mean", "f0 mean", "平均", "", 'a"b\\c', "tab\there", "\x7f", "🎵", "MFCC-1_a",
+    ])
+    def test_toml_roundtrip_of_any_name(self, tmp_path, name):
+        path = tmp_path / "contract.toml"
+        contract = FeatureContract(n_features=2, groups={name: 2}, producing_tool=name)
+        contract.to_toml(path)
+        assert read_contract(path) == contract
+        assert read_contract(path).resolve_names() == [f"{name}0", f"{name}1"]
+
+        contract = FeatureContract(feature_names=[name, "x"])
+        contract.to_toml(path)
+        assert read_contract(path) == contract

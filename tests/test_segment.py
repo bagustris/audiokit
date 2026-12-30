@@ -82,3 +82,15 @@ def test_segments_to_audformat_index_handles_malformed_times():
         {"source_file": None, "start": "N/A", "end": None},
     ])
     assert idx == {"file": [""], "start": [0.0], "end": [0.0]}
+
+
+@pytest.mark.parametrize("row, message", [
+    ("a.wav,0.1", "line 3: 'end' must be a number, but it is missing"),
+    ("a.wav,,0.2", "line 3: 'start' must be a number, but it is missing"),
+    ("a.wav,0.1,abc", "line 3: 'end' must be a number, got 'abc'"),
+])
+def test_read_segments_csv_bad_time_raises(tmp_path, row, message):
+    path = tmp_path / "segments.csv"
+    path.write_text(f"source_file,start,end\na.wav,0.0,0.1\n{row}\n")
+    with pytest.raises(AudiokitError, match=message):
+        read_segments_csv(path)
