@@ -6,6 +6,7 @@ Progress is written to stderr and can be silenced with ``progress=False``.
 """
 
 import hashlib
+import json
 import os
 import re
 import sys
@@ -14,13 +15,22 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, NamedTuple
 
 from ._lock import file_lock
 from .errors import AudiokitError
 
 _TIMEOUT = 60  # seconds without any data
 _CONTENT_RANGE = re.compile(r"bytes ([0-9]+)-([0-9]+)/([0-9]+)", re.IGNORECASE)
+_STRONG_ETAG = re.compile(r'"[\x21\x23-\x7e\x80-\xff]*"')
+
+
+class _Source(NamedTuple):
+    """The version of the remote file that the bytes in a partial file come from."""
+
+    url_sha256: str  # not the URL itself, which can contain a password or token
+    etag: str
+    size: int
 
 
 def verify_sha256(path: "Path | str", expected: str) -> bool:
@@ -65,9 +75,13 @@ def download_file(
 
     Supports ``http(s)://`` and ``file://`` URLs. The data goes to
     ``<dest>.part``, which becomes ``dest`` only when it is complete, so an
-    existing ``dest`` is always a whole file. A later call resumes the partial
-    file with an HTTP ``Range`` request. If the server does not answer with
-    exactly the missing bytes, the download starts again from zero.
+    existing ``dest`` is always a whole file.
+
+    A later call resumes the partial file with an HTTP ``Range`` request if
+    ``<dest>.part.json`` shows that the bytes come from the same URL and the
+    server confirms with a strong ``ETag`` that the file has not changed. With
+    *sha256*, it also resumes a partial file of unknown origin. In all other
+    cases the download starts again from zero.
 
     When *sha256* is provided the digest of the file is verified before it is
     moved to ``dest``, and an existing ``dest`` that matches is not downloaded
@@ -95,7 +109,7 @@ def download_file(
             try:
                 _download_and_publish(url, part, dest, sha256, progress)
             finally:
-                part.unlink(missing_ok=True)
+                _discard(part)
     except AudiokitError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -109,25 +123,71 @@ def _download_and_publish(url: str, part: Path, dest: Path, sha256: str, progres
     _download_to(part, url, sha256, progress)
     _raise_if_hash_mismatch(part, dest, sha256)
     os.replace(part, dest)
+    _source_path(part).unlink(missing_ok=True)
 
 
-def _open(url: str, start: int = 0):  # noqa: ANN202
+def _source_path(part: Path) -> Path:
+    return part.with_name(part.name + ".json")
+
+
+def _discard(part: Path) -> None:
+    """Remove a partial file. Its source goes first, so that it never describes other bytes."""
+    _source_path(part).unlink(missing_ok=True)
+    part.unlink(missing_ok=True)
+
+
+def _save_source(part: Path, url: str, response, size: "int | None") -> None:  # noqa: ANN001
+    """Record the source of a new partial file, unless no later response could confirm it."""
+    etag = response.headers.get("ETag", "").strip()
+    if size and _STRONG_ETAG.fullmatch(etag):
+        source = _Source(_url_sha256(url), etag, size)
+        _source_path(part).write_text(json.dumps(source._asdict()), encoding="utf-8")
+
+
+def _url_sha256(url: str) -> str:
+    return hashlib.sha256(url.encode()).hexdigest()
+
+
+def _load_source(part: Path) -> "_Source | None":
+    try:
+        source = _Source(**json.loads(_source_path(part).read_text(encoding="utf-8")))
+        valid = _STRONG_ETAG.fullmatch(source.etag) and source.size > 0
+    except (OSError, ValueError, TypeError):
+        return None
+    return source if valid else None
+
+
+def _resume_point(part: Path, url: str, sha256: str) -> "tuple[int, _Source | None]":
+    """Return how many bytes of ``part`` to keep, and their source if it is known."""
+    size = part.stat().st_size if part.exists() else 0
+    source = _load_source(part)
+    if source is None:
+        return (size if sha256 else 0), None  # only the checksum can tell if they fit
+    if source.url_sha256 != _url_sha256(url) or size > source.size:
+        return 0, None
+    # Leave a byte to ask for: the server confirms the ETag only if it has data to send.
+    return min(size, source.size - 1), source
+
+
+def _open(url: str, start: int = 0, source: "_Source | None" = None):  # noqa: ANN202
     req = urllib.request.Request(url)
     if start > 0:
         req.add_header("Range", f"bytes={start}-")
+        if source:
+            req.add_header("If-Range", source.etag)
     return urllib.request.urlopen(req, timeout=_TIMEOUT)  # noqa: S310 - explicit scheme support
 
 
-def _open_rest(url: str, start: int):  # noqa: ANN202
+def _open_rest(url: str, start: int, source: "_Source | None"):  # noqa: ANN202
     """Request the bytes from ``start`` on. Return ``None`` if the answer can't be used."""
     try:
-        response = _open(url, start)
+        response = _open(url, start, source)
     except urllib.error.HTTPError as exc:
         if exc.code != 416:
             raise
         exc.close()
         return None
-    if getattr(response, "status", None) == 206 and not _is_rest(response, start):
+    if getattr(response, "status", None) == 206 and not _is_rest(response, start, source):
         response.close()
         return None
     return response
@@ -135,8 +195,8 @@ def _open_rest(url: str, start: int):  # noqa: ANN202
 
 def _download_to(part: Path, url: str, sha256: str, progress: bool) -> None:
     """Complete ``part``, or download it again from the start if that is not safe."""
-    start = part.stat().st_size if part.exists() else 0
-    response = _open_rest(url, start) if start else None
+    start, source = _resume_point(part, url, sha256)
+    response = _open_rest(url, start, source) if start else None
     if response is None:
         if start and sha256 and verify_sha256(part, sha256):
             return  # nothing is missing
@@ -149,6 +209,8 @@ def _download_to(part: Path, url: str, sha256: str, progress: bool) -> None:
             total_size = _range_of(response)[2]
         elif status in (200, None):
             start, total_size = 0, _body_size(response, url)
+            _discard(part)
+            _save_source(part, url, response, total_size)
         else:
             raise AudiokitError(f"Download failed: unexpected HTTP status {status} for {url}")
         received = _write_response(response, part, start, total_size, progress)
@@ -157,11 +219,11 @@ def _download_to(part: Path, url: str, sha256: str, progress: bool) -> None:
     if total_size is None or received == total_size:
         return
     if received > total_size:
-        part.unlink()
+        _discard(part)
         raise AudiokitError(f"Download failed: received more than {total_size} bytes for {url}")
     raise AudiokitError(
         f"Download incomplete: received {received} of {total_size} bytes "
-        f"for {url}. Run it again to resume."
+        f"for {url}. Run it again to continue."
     )
 
 
@@ -171,9 +233,11 @@ def _range_of(response) -> "tuple[int, int, int] | None":  # noqa: ANN001
     return tuple(int(number) for number in match.groups()) if match else None
 
 
-def _is_rest(response, start: int) -> bool:  # noqa: ANN001
-    """Return ``True`` if a 206 response is for all bytes from ``start`` to the end."""
+def _is_rest(response, start: int, source: "_Source | None") -> bool:  # noqa: ANN001
+    """Return ``True`` if a 206 response is for all bytes from ``start`` to the end of ``source``."""
     first, last, total_size = _range_of(response) or (0, 0, 0)
+    if source and (total_size != source.size or response.headers.get("ETag", "").strip() != source.etag):
+        return False  # some servers ignore If-Range
     size = total_size - start
     return (
         first == start <= last == total_size - 1
@@ -199,6 +263,7 @@ def _write_response(response, part: Path, start: int, total_size: "int | None", 
     downloaded = start
     with part.open("r+b" if start else "wb") as f:
         f.seek(start)
+        f.truncate()
         while chunk := response.read(8192):
             downloaded += len(chunk)
             if total_size is not None and downloaded > total_size:
@@ -228,7 +293,7 @@ def _raise_if_hash_mismatch(part: Path, dest: Path, sha256: str) -> None:
     ok, got = _sha256_check(part, sha256)
     if ok:
         return
-    part.unlink()  # resuming it could never succeed
+    _discard(part)  # resuming it could never succeed
     raise AudiokitError(
         f"SHA-256 mismatch for {dest}: expected {sha256}, got {got}"
     )

@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and its SHA-256 matches, so an existing `dest` is always a whole file. A partial
   file that an earlier version left at `dest` is downloaded again when
   `download_file` is called; if your code skips existing files, delete it once.
+- Without `sha256`, `download_file` always downloads an existing `dest` again. The
+  size alone does not show that it is still the file on the server.
 - `read_segments_csv` raises `AudiokitError` with the line number when `start` or
   `end` is missing (was a `TypeError`) or not a number (was returned as text).
 - `create_manifest` leaves out a `manifest.json` directly in the directory. It listed
@@ -27,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `download_file` reported success when the connection ended early and no `sha256`
   was given, and waited forever on a stalled connection (now 60 s).
+- `download_file` resumed a partial file without checking where it came from. If the
+  file on the server had changed, or the URL was another one, the result was a mix of
+  both. Without `sha256`, it now resumes only if the URL is the same and the server
+  confirms the strong `ETag` and size recorded in `<dest>.part.json`.
 - `download_file` accepted wrong bytes when the server answered a resume request
   with another range than the missing one, and an empty file for `204 No Content`.
   It now checks `Content-Range`, `Content-Length` and the status, and starts again

@@ -69,43 +69,29 @@ def test_download_bad_url_raises():
                       progress=False)
 
 
-class _RangeHandler(http.server.BaseHTTPRequestHandler):
-    """Serves ``server.payload`` with ``Range`` support, at most ``server.limit`` bytes at a time."""
-
-    def do_GET(self):
-        self.server.ranges.append(self.headers.get("Range"))
-        data, size = self.server.payload, len(self.server.payload)
-        start = int(re.search(r"\d+", self.headers.get("Range", "0"))[0])
-        if start and start >= size:
-            self.send_response(416)
-            self.send_header("Content-Range", f"bytes */{size}")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        self.send_response(206 if start else 200)
-        if start:
-            self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
-        self.send_header("Content-Length", str(size - start))
-        self.end_headers()
-        self.wfile.write(data[start:start + self.server.limit])  # then the connection closes
-
-    def log_message(self, *args):
-        pass
+def _reply_from_file(handler):
+    """Send ``server.payload`` as RFC 9110 says, but at most ``server.limit`` bytes of it."""
+    server = handler.server
+    data, size = server.payload, len(server.payload)
+    headers = {"ETag": server.etag} if server.etag else {}
+    range_, if_range = server.requests[-1]
+    if range_ is None or if_range not in (None, server.etag):
+        handler.reply(200, data[:server.limit], {"Content-Length": size, **headers})
+        return
+    start = int(re.fullmatch(r"bytes=(\d+)-", range_)[1])
+    if start >= size:
+        handler.reply(416, b"", {"Content-Range": f"bytes */{size}", "Content-Length": 0})
+        return
+    headers |= {"Content-Range": f"bytes {start}-{size - 1}/{size}", "Content-Length": size - start}
+    handler.reply(206, data[start:start + server.limit], headers)
 
 
 @pytest.fixture
-def range_server():
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
-    server.payload, server.limit, server.ranges = bytes(range(256)) * 800, 10**9, []
-    server.url = f"http://127.0.0.1:{server.server_address[1]}/model.onnx"
-    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
-    thread.start()
-    try:
-        yield server
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+def range_server(server):
+    """Serves ``payload`` with ``Range`` and ``If-Range`` support."""
+    server.payload, server.etag, server.limit = bytes(range(256)) * 800, '"v1"', 10**9
+    server.respond = _reply_from_file
+    return server
 
 
 def test_download_that_ends_early_is_an_error_and_can_be_resumed(range_server, tmp_path):
@@ -118,7 +104,7 @@ def test_download_that_ends_early_is_an_error_and_can_be_resumed(range_server, t
     range_server.limit = 10**9
     download_file(range_server.url, dest, progress=False)
     assert dest.read_bytes() == range_server.payload
-    assert range_server.ranges == [None, "bytes=100000-"]
+    assert range_server.requests == [(None, None), ("bytes=100000-", '"v1"')]
     assert [p.name for p in tmp_path.iterdir()] == ["model.onnx"]
 
 
@@ -150,7 +136,7 @@ def test_complete_partial_file_is_only_moved(range_server, tmp_path):
     part.write_bytes(range_server.payload)
     sha256 = hashlib.sha256(range_server.payload).hexdigest()
     download_file(range_server.url, tmp_path / "model.onnx", sha256=sha256, progress=False)
-    assert range_server.ranges == ["bytes=204800-"]          # answered with 416
+    assert range_server.requests == [("bytes=204800-", None)]  # answered with 416
     assert (tmp_path / "model.onnx").read_bytes() == range_server.payload
     assert not part.exists()
 
@@ -170,6 +156,135 @@ def test_resumed_file_with_wrong_hash_can_be_downloaded_again(range_server, tmp_
     assert not list(tmp_path.iterdir())
     download_file(range_server.url, dest, sha256=sha256, progress=False)
     assert dest.read_bytes() == range_server.payload
+
+
+def _interrupt(server, dest, **kwargs):
+    """Let a download of the current file end after 1000 bytes."""
+    server.limit = 1000
+    with pytest.raises(AudiokitError, match="received 1000 of"):
+        download_file(server.url, dest, progress=False, **kwargs)
+    server.limit = 10**9
+    server.requests.clear()
+
+
+@pytest.mark.parametrize("size", [204_800, 300_000, 5000, 1000, 10])
+@pytest.mark.parametrize("with_sha256", [False, True])
+def test_file_that_changed_after_the_interruption_is_restarted(range_server, tmp_path, size, with_sha256):
+    dest = tmp_path / "model.onnx"
+    _interrupt(range_server, dest)
+    range_server.payload, range_server.etag = b"n" * size, '"v2"'
+    sha256 = hashlib.sha256(range_server.payload).hexdigest() if with_sha256 else ""
+    download_file(range_server.url, dest, sha256=sha256, progress=False)
+    assert range_server.requests == [("bytes=1000-", '"v1"')]  # answered with the whole file
+    assert dest.read_bytes() == range_server.payload
+    assert [p.name for p in tmp_path.iterdir()] == ["model.onnx"]
+
+
+@pytest.mark.parametrize("etag", ['"v2"', 'W/"v1"', None])
+def test_range_answer_without_the_same_etag_is_not_used(server, range_server, tmp_path, etag):
+    dest = tmp_path / "model.onnx"
+    _interrupt(range_server, dest)
+    range_server.payload, range_server.etag = b"n" * 204_800, etag
+
+    def ignore_if_range(handler):
+        server.requests[-1] = (server.requests[-1][0], None)
+        _reply_from_file(handler)
+
+    server.respond = ignore_if_range
+    download_file(server.url, dest, progress=False)
+    assert server.requests == [("bytes=1000-", None), (None, None)]
+    assert dest.read_bytes() == range_server.payload
+
+
+@pytest.mark.parametrize("etag", [None, 'W/"v1"', "v1", '"v"1"'])
+def test_partial_file_without_a_strong_etag_is_restarted(range_server, tmp_path, etag):
+    dest = tmp_path / "model.onnx"
+    range_server.etag = etag
+    _interrupt(range_server, dest)
+    range_server.payload = b"n" * 204_800
+    download_file(range_server.url, dest, progress=False)
+    assert range_server.requests == [(None, None)]
+    assert dest.read_bytes() == range_server.payload
+
+
+def test_partial_file_without_a_strong_etag_is_resumed_with_a_checksum(range_server, tmp_path):
+    dest = tmp_path / "model.onnx"
+    sha256 = hashlib.sha256(range_server.payload).hexdigest()
+    range_server.etag = None
+    _interrupt(range_server, dest, sha256=sha256)
+    download_file(range_server.url, dest, sha256=sha256, progress=False)
+    assert range_server.requests == [("bytes=1000-", None)]
+    assert dest.read_bytes() == range_server.payload
+
+
+@pytest.mark.parametrize("with_sha256", [False, True])
+def test_partial_file_of_another_url_is_restarted(range_server, tmp_path, with_sha256):
+    dest = tmp_path / "model.onnx"
+    _interrupt(range_server, dest)
+    range_server.payload = b"n" * 204_800                    # with the same ETag
+    sha256 = hashlib.sha256(range_server.payload).hexdigest() if with_sha256 else ""
+    download_file(range_server.url + "?v=2", dest, sha256=sha256, progress=False)
+    assert range_server.requests == [(None, None)]
+    assert dest.read_bytes() == range_server.payload
+
+
+@pytest.mark.parametrize("source", [
+    None, "", "[]", "{}", '{"url_sha256": "", "etag": "\\"v1\\"", "size": "8"}',
+    '{"url_sha256": "", "etag": 1, "size": 8}', '{"url_sha256": "", "etag": "\\"v1\\"", "size": 8}',
+])
+def test_partial_file_of_unknown_origin_is_restarted(range_server, tmp_path, source):
+    dest = tmp_path / "model.onnx"
+    (tmp_path / "model.onnx.part").write_bytes(b"x" * len(range_server.payload))
+    if source is not None:
+        (tmp_path / "model.onnx.part.json").write_text(source)
+    download_file(range_server.url, dest, progress=False)
+    assert range_server.requests == [(None, None)]
+    assert dest.read_bytes() == range_server.payload
+    assert [p.name for p in tmp_path.iterdir()] == ["model.onnx"]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_complete_partial_file_is_confirmed_by_the_server(range_server, monkeypatch, tmp_path, changed):
+    dest = tmp_path / "model.onnx"
+
+    def replace(src, dst):
+        raise PermissionError("file is in use")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("audiokit.download.os.replace", replace)
+        with pytest.raises(AudiokitError, match="file is in use"):
+            download_file(range_server.url, dest, progress=False)
+    range_server.requests.clear()
+    if changed:
+        range_server.payload, range_server.etag = b"n" * 204_800, '"v2"'
+
+    download_file(range_server.url, dest, progress=False)
+    assert range_server.requests == [("bytes=204799-", '"v1"')]  # only the last byte
+    assert dest.read_bytes() == range_server.payload
+    assert [p.name for p in tmp_path.iterdir()] == ["model.onnx"]
+
+
+def test_wrong_checksum_keeps_the_existing_file(range_server, tmp_path):
+    dest = tmp_path / "model.onnx"
+    dest.write_bytes(b"old model")
+    sha256 = hashlib.sha256(b"n" * 204_800).hexdigest()
+    _interrupt(range_server, dest, sha256=sha256)
+    with pytest.raises(AudiokitError, match="SHA-256 mismatch"):
+        download_file(range_server.url, dest, sha256=sha256, progress=False)
+    assert dest.read_bytes() == b"old model"
+    assert [p.name for p in tmp_path.iterdir()] == ["model.onnx"]
+
+    range_server.payload = b"n" * 204_800
+    download_file(range_server.url, dest, sha256=sha256, progress=False)
+    assert range_server.requests[-1] == (None, None)
+    assert dest.read_bytes() == range_server.payload
+
+
+def test_secrets_in_the_url_are_not_stored(range_server, tmp_path):
+    range_server.limit = 1000
+    with pytest.raises(AudiokitError):
+        download_file(range_server.url + "?token=secret", tmp_path / "model.onnx", progress=False)
+    assert "secret" not in (tmp_path / "model.onnx.part.json").read_text()
 
 
 PAYLOAD = b"CCCCdddd"
