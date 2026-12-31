@@ -1,0 +1,36 @@
+Audio dataset: dataset
+  files         22 (1 corrupted, 1 empty, 19 ok, 1 unreadable)
+  not audio     3 .csv
+  duration      0:01:10.0 in total
+  per file      min 0.05 s, p5 1.81 s, p25 2.00 s, p50 2.00 s, p75 2.75 s, p95 5.70 s, max 30.00 s, mean 3.69 s
+  sample rates  8000 Hz: 1, 16000 Hz: 18
+  channels      1: 18, 2: 1
+  formats       FLAC/PCM_16: 1, WAV/FLOAT: 1, WAV/PCM_16: 16, WAV/ULAW: 1
+
+Warnings
+  unreadable           1  can't be opened as audio: problems/not_audio.wav
+  corrupted            1  damaged or cut off: problems/cut_off.wav
+  empty                1  no samples: problems/empty.wav
+  non_finite           1  NaN or infinite samples: problems/nan.wav
+  silent               1  (almost) only silence: problems/silent.wav
+  clipping             1  clipped samples: problems/clipped.wav
+  dc_offset            1  mean far from zero: problems/dc_offset.wav
+  too_short            1  unusually short: problems/short.wav
+  too_long             1  unusually long: problems/long.wav
+  format_mismatch      4  not the most common sample rate, channels, format and subtype: problems/nan.wav, problems/stereo.wav, problems/telephone.wav and 1 more
+  duplicate            4  same audio as another file: s01/001.wav, s02/copy_of_001.wav, s03/002.wav and 1 more
+  split_leakage        4  same audio in several splits: s01/001.wav, s02/copy_of_001.wav, s03/002.wav and 1 more
+  speaker_overlap      4  speaker in several splits: s02/000.wav, s02/001.wav, s03/002.wav and 1 more
+  note: 3 file names are used in several directories, 3 of them for different audio
+
+Splits
+  train         4 files, 0:00:09.5, 3 speakers
+  validation    1 files, 0:00:02.5, 1 speakers
+  test          2 files, 0:00:05.5, 2 speakers
+  15 files are in no split
+  identical audio: 2
+    train: s01/001.wav; test: s02/copy_of_001.wav
+    train: s03/002.wav; test: s03/002_copy.flac
+  speaker overlap: 2
+    s02 - train: s02/000.wav; validation: s02/001.wav
+    s03 - train: s03/002.wav; test: s03/002_copy.flac

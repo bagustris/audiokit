@@ -1,7 +1,7 @@
 # audiokit
 
 **Purpose-neutral audio plumbing** — the small, dependency-light building blocks
-(audio I/O, resampling, energy-VAD, SNR, model download, integrity
+(audio I/O, resampling, energy-VAD, SNR, dataset audit, model download, integrity
 verification, feature contracts, segment CSV export, scaler JSON) that
 [`coughkit`](../coughkit), [`sherox`](../sherox), and [`nkululeko`](../nkululeko)
 each currently re-implement on their own.
@@ -41,6 +41,8 @@ from audiokit import (
     NumpyStandardScaler, scaler_from_json, scaler_to_json,         # scalers
     energy_vad,                                                   # vad
     SNREstimator, estimate_snr, compute_snr,                      # snr
+    inspect_audio, audit_dataset,                                 # audit
+    AuditThresholds, AudioReport, DatasetReport,
     render_mic_level, run_cli,                                    # cli
     AudiokitError,                                                # errors
 )
@@ -63,6 +65,8 @@ from audiokit import (
 | `audiokit.vad` | `energy_vad` | Hysteresis-comparator event detector for **any** high-energy events (coughs, claps, impulses); returns sample-index segments + boolean mask | coughkit `segment_cough` |
 | `audiokit.snr` | `SNREstimator` / `estimate_snr` | Percentile log-energy SNR (general; no segmentation needed) | nkululeko `estimate_snr.py` |
 | | `compute_snr` | Mask-based RMS(event)/RMS(background) SNR via `energy_vad` | coughkit `compute_SNR` |
+| `audiokit.inspection` | `inspect_audio` / `AuditThresholds` | Format, level, DC offset, clipping, silence, SNR, non-finite samples and hashes of one file, in bounded memory; empty, unreadable and corrupted files are reported, not raised | — |
+| `audiokit.audit` | `audit_dataset` | Statistics, warnings, duplicates, and leakage between splits for a directory; text, JSON and CSV reports. Also the command `audiokit audit` | — |
 | `audiokit.cli` | `render_mic_level` | In-place RMS level bar for mic feedback | sherox |
 | | `run_cli` | Map `AudiokitError`→message on stderr + exit 1, `KeyboardInterrupt`→exit 130 | sherox |
 
@@ -114,6 +118,30 @@ contract = FeatureContract(n_features=3, feature_names=["mfcc0", "mfcc1", "zcr"]
 contract.validate_model_feature_names(["mfcc0", "mfcc1", "zcr"])
 ```
 
+## Dataset audit
+
+Check a dataset before you train or evaluate a model on it:
+
+```bash
+audiokit audit ./dataset --recursive --output report.json --csv files.csv
+```
+
+```python
+from audiokit import audit_dataset, inspect_audio
+
+report = inspect_audio("sample.wav")          # report.duration, .rms_dbfs, .issues, ...
+summary = audit_dataset("dataset/", splits={"train": "train.csv", "test": "test.csv"})
+print(summary)
+summary.to_json("report.json")
+```
+
+It finds empty, unreadable, cut-off, silent, clipped, and unusually short or long files, DC
+offset, NaN, mixed formats, duplicates, and audio or speakers that are in more than one split.
+With `--fail-on corrupted,split_leakage`, the command exits with status 3 if it finds one of
+these. [`docs/audit.md`](docs/audit.md) defines every measurement and its limits, and
+[`examples/audit`](examples/audit) has example reports. All limits are heuristics: set them for
+your data.
+
 ## Design notes & deliberate divergences from the seed code
 
 - **No `rich`.** sherox prints status with `rich`; audiokit uses the stdlib
@@ -150,6 +178,9 @@ uv run --with pytest pytest -q       # all offline & deterministic
 | `test_testing.py` | shared synthetic audio fixture factories |
 | `test_vad.py` | single-burst detection, events at the start and end, empty signal, pure silence, segment/mask consistency |
 | `test_cli.py` | mic level bar, `run_cli` messages and exit codes |
+| `test_inspection.py` | every measurement against known signals, block-size independence, memory, hashes, empty/unreadable/cut-off files |
+| `test_audit.py` | statistics, warnings, duplicates, equal names, splits and manifests, speaker overlap, JSON/CSV/text reports, files stay unchanged |
+| `test_main.py` | `audiokit audit`: options, exit codes, output encodings, the example |
 | `test_snr.py` | high-SNR positive, silence→0, short-signal guard, event-over-background, no-event→0 |
 | `test_package.py` | version string and complete public-API export |
 

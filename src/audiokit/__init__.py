@@ -3,10 +3,12 @@
 Re-exports the public API so callers can ``from audiokit import read_wav`` etc.
 """
 
+from .audit import DatasetReport, audit_dataset
 from .cli import render_mic_level, run_cli
 from .contract import FeatureContract, read_contract
 from .download import download_file, safe_tar_members, verify_sha256, sha256_of
 from .errors import AudiokitError
+from .inspection import AudioReport, AuditThresholds, inspect_audio
 from .integrity import create_manifest, verify_integrity
 from .io import mic_stream, pipe_stream, read_wav, resample, wav_duration
 from .scaler import NumpyStandardScaler, scaler_to_json, scaler_from_json
@@ -57,4 +59,10 @@ __all__ = [
     "write_segments_csv",
     "read_segments_csv",
     "segments_to_audformat_index",
+    # audit
+    "inspect_audio",
+    "AudioReport",
+    "AuditThresholds",
+    "audit_dataset",
+    "DatasetReport",
 ]
