@@ -39,7 +39,7 @@ more memory (except 800 bytes per second of audio for the SNR). Samples are `flo
 | `dc_offset` | Mean of each channel; the one furthest from zero, with its sign | Short or very low-pitched recordings have a mean that is not zero without any offset |
 | `clipping_ratio` | Part of the *N* samples that are in a **run of 3 or more** samples of one channel with \|x\| ≥ `clip_level` | See below |
 | `silence_ratio` | Part of the recording in 20 ms frames with a power below `silence_dbfs`: mean of (*x* - mean of the channel in this frame)² over all channels | An absolute level: a quiet recording can be "silent", and background noise is not. An offset does not matter |
-| `snr_db` | `estimate_snr` of audiokit, on the mean of all channels, with 20 ms windows every 10 ms: mean log energy of the loudest quarter of the frames minus that of the quietest quarter | An estimate for speech with pauses. A steady tone, music, or speech without pauses gives a low value although it is clean. **Digital silence** (zero padding, noise gates) counts as the noise, so 50 ms of it can already make the value much too high, and a noisy file then passes `min_snr_db`. Do not trust values from about 90 dB |
+| `snr_db` | `estimate_snr` of audiokit, on the mean of all channels, with 20 ms windows every 10 ms: mean log energy of the loudest quarter of the frames minus that of the quietest quarter | An estimate for speech with pauses. A steady tone, music, or speech without pauses gives a low value although it is clean. **Digital silence** (zero padding, noise gates) counts as the noise, so 50 ms of it can already make the value of a short recording much too high, and a noisy file then passes `min_snr_db`. Values over about 70 dB are usually a sign of this, but lower ones can be wrong too |
 | `non_finite` | Number of NaN and infinite samples (float files only) | They are left out of `peak`, `rms` and `dc_offset`, and count as 0 in the other measurements |
 | `sha256` | SHA-256 of the file | |
 | `pcm_sha256` | With `pcm_hash=True`: SHA-256 of the sample rate, the number of channels, and the decoded samples | See [Duplicates](#duplicates) |
@@ -95,12 +95,14 @@ audit_dataset("dataset/", thresholds=AuditThresholds(min_duration=1.0, max_durat
 ```
 
 `--fail-on` makes the command exit with status 3 if there are certain warnings, for example in a
-training script. Status 1 is an error, and 2 a wrong command line. A check that you name but that
-was not done, such as `speaker_overlap` without speaker IDs, is an error too; `any` means all
-checks that were done.
+training script. Status 1 is an error, and 2 a wrong command line. It is also an error to name
+`low_snr` without `--min-snr-db`, `split_leakage` without the manifests of two splits, or
+`speaker_overlap` if a split has no speaker IDs, because these were not checked. `any` means all
+warnings that were given, and a warning that you turned off with `none` never fails.
 
 ```bash
-audiokit audit ./dataset --quiet --fail-on corrupted,split_leakage,speaker_overlap && python train.py
+audiokit audit ./dataset --quiet --train train.csv --test test.csv \
+    --fail-on corrupted,split_leakage,speaker_overlap && python train.py
 ```
 
 ## Duplicates
@@ -113,9 +115,12 @@ audiokit audit ./dataset --quiet --fail-on corrupted,split_leakage,speaker_overl
 Both are exact. A copy that was resampled, trimmed, changed in level, or compressed with a lossy
 codec is **not** found. Files without samples are never duplicates.
 
+Use `pcm_hash` for float WAV files: many programs, such as soundfile, store the time in them, so the
+same samples written twice have a different SHA-256.
+
 `same_names` lists file names that are used in several directories. This is only a note, because
 names such as `s1/001.wav` and `s2/001.wav` are normal. `identical_audio` says if the files are
-duplicates as defined above, so without `pcm_hash` a WAV and a FLAC copy are "different".
+duplicates as defined above, so without `pcm_hash` a 16-bit and a 24-bit copy are "different".
 
 ## Leakage between splits
 
@@ -160,6 +165,7 @@ audiokit audit ./dataset --train train.csv --test test.csv --speaker-pattern '^(
 ## Which files are checked
 
 Files with the extensions in `audiokit.audit.AUDIO_EXTENSIONS`, plus all files in the manifests.
+Subdirectories are included, unless you use `--no-recursive` or `recursive=False`.
 Hidden files and directories are left out. Links to directories are not followed, but listed in
 `skipped_links`. Other files are counted per extension in `skipped_files`, so that you notice, for
 example, `.m4a` files, which libsndfile can't read.

@@ -114,7 +114,7 @@ def _audit(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             path_column=args.path_column,
             speaker_column=args.speaker_column,
             speaker_pattern=args.speaker_pattern,
-            progress=sys.stderr.isatty(),
+            progress=sys.stderr is not None and sys.stderr.isatty(),
         )
     except ValueError as exc:  # a threshold or the speaker pattern
         parser.error(str(exc))
@@ -143,13 +143,14 @@ def _not_checked(report: DatasetReport) -> Dict[str, str]:
         reasons["low_snr"] = "it needs --min-snr-db"
     if leakage.get("identical_audio") is None:
         reasons["split_leakage"] = "it needs the manifests of two splits"
-    if leakage.get("speaker_overlap") is None:
-        reasons["speaker_overlap"] = "it needs two splits with speaker IDs"
+    speakers = [split["speakers"] for split in leakage.get("splits", {}).values()]
+    if len(speakers) < 2 or not all(speakers):
+        reasons["speaker_overlap"] = "it needs two splits, and speaker IDs in every split"
     return reasons
 
 
 def _print(text: str) -> None:
-    encoding = sys.stdout.encoding or "utf-8"  # may not have all characters of the file names
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"  # may not have all characters of the file names
     print(text.encode(encoding, "backslashreplace").decode(encoding))
 
 

@@ -7,6 +7,7 @@ definitions and limits of all measurements are in ``docs/audit.md``.
 
 import hashlib
 import math
+import numbers
 import os
 import re
 import stat
@@ -66,8 +67,9 @@ class AuditThresholds:
             value = getattr(self, item.name)
             if value is None and item.name not in ("clip_level", "silence_dbfs"):
                 continue
-            if not isinstance(value, (int, float)) or not math.isfinite(value):
+            if not isinstance(value, numbers.Real) or not math.isfinite(value):
                 raise ValueError(f"{item.name} must be a finite number, not {value!r}.")
+            object.__setattr__(self, item.name, float(value))  # JSON can't store NumPy numbers
             if item.name not in ("silence_dbfs", "min_snr_db") and value < 0:
                 raise ValueError(f"{item.name} must not be negative, got {value}.")
         for name in ("clip_level", "max_clipping_ratio", "max_silence_ratio"):

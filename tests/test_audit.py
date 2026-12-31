@@ -23,7 +23,11 @@ def dataset(tmp_path):
     """Return ``add(name, signal, sr)``, which writes a file below ``add.root``."""
 
     def add(name, signal=None, sr=SR):
-        return write_mono_wav(add.root / name, _tone(sr=sr) if signal is None else signal, sr)
+        path = add.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Not FLOAT: libsndfile puts the time into such files, so copies would differ.
+        sf.write(str(path), _tone(sr=sr) if signal is None else signal, sr, format="WAV", subtype="PCM_16")
+        return str(path)
 
     add.root = tmp_path / "data"
     add.root.mkdir()
@@ -102,7 +106,7 @@ def test_summary(dataset):
     assert summary["sample_rates"] == {"8000": 1, "16000": 5}
     assert summary["channels"] == {"1": 5, "2": 1}
     assert summary["formats"][0] == {
-        "sample_rate": SR, "channels": 1, "format": "WAV", "subtype": "FLOAT", "files": 4,
+        "sample_rate": SR, "channels": 1, "format": "WAV", "subtype": "PCM_16", "files": 4,
     }
     assert report.issues == {"unreadable": ["broken.wav"], "format_mismatch": ["8k.wav", "stereo.wav"]}
 
@@ -381,7 +385,9 @@ def messy(dataset, tmp_path):
     dataset("copy, of \"a\".wav")
     dataset("日本語.wav", make_noise(1.0, SR, 0.1))
     dataset("silent.wav", make_silence(1.0, SR))
-    dataset("nan.wav", np.append(_tone(350.0)[1:], np.float32("nan")))
+    with_nan = _tone(350.0)
+    with_nan[100] = np.nan
+    sf.write(str(dataset.root / "nan.wav"), with_nan, SR, subtype="FLOAT")
     (dataset.root / "broken.wav").write_bytes(b"RIFF")
     splits = {
         "train": _manifest(tmp_path, "train", [("good/a.wav", "s1"), ("good/b.wav", "s2")]),
@@ -401,6 +407,7 @@ def test_json_report(messy, tmp_path):
     assert data["thresholds"]["silence_dbfs"] == -60.0
     assert data["summary"]["status"] == {"ok": 6, "unreadable": 1}
     assert data["issues"] == report.issues
+    assert data["issues"]["non_finite"] == ["nan.wav"]
     assert data["leakage"]["speaker_overlap"][0]["speaker"] == "s2"
     assert [f["path"] for f in data["files"]] == [f.path for f in report.files]
 

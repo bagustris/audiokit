@@ -179,9 +179,10 @@ def test_result_does_not_depend_on_the_block_size(tmp_path, monkeypatch, block):
     rng = np.random.default_rng(0)
     signal = np.clip(rng.standard_normal((20_011, 2)) * [0.9, 0.1], -1, 1)
     signal[5000:6000], signal[7000:7100, 0], signal[-5:] = 0, 1, 1
-    expected = _inspect(tmp_path, signal, pcm_hash=True).to_dict()           # one block
+    path = _write(tmp_path / "a.wav", signal)
+    expected = inspect_audio(path, pcm_hash=True).to_dict()                  # one block
     monkeypatch.setattr(inspection, "_BLOCK_SAMPLES", block)
-    result = _inspect(tmp_path, signal, pcm_hash=True).to_dict()
+    result = inspect_audio(path, pcm_hash=True).to_dict()
     assert expected["clipping_ratio"] > 0 and expected["silence_ratio"] > 0
     assert result == {k: pytest.approx(v, rel=1e-8) if isinstance(v, float) else v for k, v in expected.items()}
 
@@ -269,9 +270,10 @@ def test_damaged_flac_is_corrupted(tmp_path):
 
 
 @needs_mp3
-@pytest.mark.parametrize("tag", [b"", b"ID3\x04\0\0" + bytes([0, 0, 2, 0]) + bytes(256)])
+@pytest.mark.parametrize("tag", [b"", b"ID3\x04\0\0" + bytes([0, 0, 2, 0]) + bytes(256)], ids=["plain", "ID3v2"])
 def test_mp3_without_a_length_is_not_called_corrupted(tmp_path, tag):
     """libsndfile then estimates the length from the file size, often too long."""
+    pytest.importorskip("soundfile", "0.13")                                 # for bitrate_mode
     path = tmp_path / "a.mp3"
     sf.write(str(path), make_noise(3.0, 44100, 0.1), 44100, bitrate_mode="CONSTANT", compression_level=0.5)
     data = path.read_bytes()
@@ -332,3 +334,9 @@ def test_none_turns_warnings_off(tmp_path):
 def test_wrong_thresholds(wrong):
     with pytest.raises(ValueError, match=next(iter(wrong))):
         AuditThresholds(**wrong)
+
+
+def test_thresholds_can_be_numpy_numbers():
+    limits = AuditThresholds(max_duration=np.int64(3), min_snr_db=np.float32(1.5), max_dc_offset=None)
+    assert (type(limits.max_duration), limits.max_duration) == (float, 3.0)
+    assert (type(limits.min_snr_db), limits.min_snr_db, limits.max_dc_offset) == (float, 1.5, None)

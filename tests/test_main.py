@@ -92,6 +92,29 @@ def test_fail_on_something_that_was_not_checked(data, tmp_path, capsys, code):
     assert _exit_code(*args, "any") == 3                                     # any = all that were checked
 
 
+def test_fail_on_speaker_overlap_needs_speakers_in_every_split(data, tmp_path, capsys):
+    args = ["audit", data, "--fail-on", "speaker_overlap"]
+    for split, name, column in (
+        ("train", "a.wav", "speaker"), ("validation", "sub/b.wav", "speaker"), ("test", "sub/c.wav", "spk"),
+    ):
+        (tmp_path / f"{split}.csv").write_text(f"file,{column}\n{name},{split}\n")
+        args += [f"--{split}", tmp_path / f"{split}.csv"]
+    assert _exit_code(*args) == 1
+    out, err = capsys.readouterr()
+    assert "speaker IDs in every split" in err
+    assert "test          1 files, 0:00:01.0, 0 speakers, 1 files without speaker ID" in out
+    (tmp_path / "test.csv").write_text("file,speaker\nsub/c.wav,test\n")
+    main([str(arg) for arg in args])
+
+
+def test_closed_output_streams(data, tmp_path, monkeypatch):
+    """Python sets them to None, e.g. for ``audiokit audit ... >&-``."""
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    main(["audit", str(data), "--output", str(tmp_path / "r.json")])
+    assert (tmp_path / "r.json").exists()
+
+
 def test_reports_are_written_before_printing(data, tmp_path, monkeypatch):
     monkeypatch.setattr("audiokit.__main__._print", lambda text: sys.exit("closed pipe"))
     assert _exit_code("audit", data, "--output", tmp_path / "r.json", "--csv", tmp_path / "f.csv") == "closed pipe"

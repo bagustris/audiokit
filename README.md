@@ -137,7 +137,7 @@ summary.to_json("report.json")
 
 It finds empty, unreadable, cut-off, silent, clipped, and unusually short or long files, DC
 offset, NaN, mixed formats, duplicates, and audio or speakers that are in more than one split.
-With `--fail-on corrupted,split_leakage`, the command exits with status 3 if it finds one of
+With `--fail-on corrupted,duplicate`, the command exits with status 3 if it finds one of
 these. [`docs/audit.md`](docs/audit.md) defines every measurement and its limits, and
 [`examples/audit`](examples/audit) has example reports. All limits are heuristics: set them for
 your data.

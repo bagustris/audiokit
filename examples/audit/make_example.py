@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+from scipy.io import wavfile
 
 from audiokit.__main__ import main
 from audiokit.testing import make_noise, make_silence, make_sine
@@ -47,7 +48,8 @@ def make_dataset(root: Path) -> None:
     write("problems/stereo.wav", np.stack([_utterance(175.0, 2.0), _utterance(185.0, 2.0)], axis=1))
     with_nan = _utterance(190.0, 2.0)
     with_nan[1000:1010] = np.nan
-    write("problems/nan.wav", with_nan, subtype="FLOAT")
+    # Not with soundfile, which puts the time into float files: the hash would always change.
+    wavfile.write(root / "problems/nan.wav", SR, with_nan.astype(np.float32))
     write("problems/cut_off.wav", _utterance(195.0, 2.0))
     os.truncate(root / "problems/cut_off.wav", 20_000)
     (root / "problems/empty.wav").touch()

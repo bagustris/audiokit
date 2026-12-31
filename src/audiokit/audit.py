@@ -567,11 +567,12 @@ def _skipped_text(files: Dict[str, int], links: List[str]) -> str:
 
 def _leakage_lines(leakage: dict) -> List[str]:
     lines = []
+    has_speakers = any(info["speakers"] for info in leakage["splits"].values())
     for split, info in leakage["splits"].items():
-        lines.append(
-            f"  {split:<14}{info['files']} files, {_clock(info['duration'])}, {info['speakers']} speakers"
-            + (f", {info['files_without_speaker']} files without speaker ID" if info["speakers"] and info["files_without_speaker"] else "")
-        )
+        line = f"  {split:<14}{info['files']} files, {_clock(info['duration'])}, {info['speakers']} speakers"
+        if has_speakers and info["files_without_speaker"]:
+            line += f", {info['files_without_speaker']} files without speaker ID"
+        lines.append(line)
     if leakage["files_in_no_split"]:
         lines.append(f"  {leakage['files_in_no_split']} files are in no split")
     for title, key, missing in (
