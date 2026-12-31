@@ -6,6 +6,7 @@ and limits of all checks are in ``docs/audit.md``.
 """
 
 import csv
+import io
 import json
 import math
 import os
@@ -28,7 +29,7 @@ AUDIO_EXTENSIONS = (
 
 #: All warning codes, in the order of the report.
 ISSUES = {
-    "unreadable": "can't be opened as audio",
+    "unreadable": "missing, or can't be opened as audio",
     "corrupted": "damaged or cut off",
     "empty": "no samples",
     "non_finite": "NaN or infinite samples",
@@ -61,6 +62,7 @@ class DatasetReport:
     files: List[AudioReport]
     pcm_hash: bool = False  # whether duplicates in other formats were searched
     skipped_files: Dict[str, int] = field(default_factory=dict)  # per extension
+    skipped_links: List[str] = field(default_factory=list)  # links to directories
     duplicates: List[dict] = field(default_factory=list)
     same_names: List[dict] = field(default_factory=list)
     leakage: Optional[dict] = None
@@ -81,6 +83,7 @@ class DatasetReport:
             "files": len(self.files),
             "status": _count(f.status for f in self.files),
             "skipped_files": self.skipped_files,
+            "skipped_links": self.skipped_links,
             "total_duration": math.fsum(durations),
             "duration": _distribution(durations),
             "sample_rates": _count(f.sample_rate for f in good),
@@ -112,26 +115,27 @@ class DatasetReport:
     def to_json(self, path: "Path | str") -> None:
         """Write the complete report."""
         text = json.dumps(self.to_dict(), indent=2, ensure_ascii=False, allow_nan=False)
-        with self._create(path) as f:
-            f.write(text + "\n")
+        self._write(path, text + "\n")
 
     def to_csv(self, path: "Path | str") -> None:
         """Write one row per file. Lists are joined with ``;``."""
-        rows = [f.to_dict() for f in self.files]
-        with self._create(path) as f:
-            writer = csv.DictWriter(f, fieldnames=list(AudioReport("").to_dict()), lineterminator="\n")
-            writer.writeheader()
-            for row in rows:
-                writer.writerow({k: ";".join(v) if isinstance(v, list) else v for k, v in row.items()})
+        table = io.StringIO()
+        writer = csv.DictWriter(table, fieldnames=list(AudioReport("").to_dict()), lineterminator="\n")
+        writer.writeheader()
+        for report in self.files:
+            row = report.to_dict()
+            writer.writerow({k: ";".join(v) if isinstance(v, list) else v for k, v in row.items()})
+        self._write(path, table.getvalue())
 
-    def _create(self, path: "Path | str"):  # noqa: ANN202
-        """Open a report for writing, but never in place of an input."""
+    def _write(self, path: "Path | str", text: str) -> None:
+        """Write a report, but never in place of an input."""
         if os.path.realpath(path) in self._inputs:
             raise AudiokitError(f"The report would overwrite an audio file or manifest: {path}")
         try:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
             # A file name that is not valid UTF-8 is written as \udcXX, which JSON can read.
-            return open(path, "w", encoding="utf-8", errors="backslashreplace", newline="")
+            with open(path, "w", encoding="utf-8", errors="backslashreplace", newline="") as f:
+                f.write(text)
         except OSError as exc:
             raise AudiokitError(f"Can't write the report: {exc}") from exc
 
@@ -155,7 +159,7 @@ def audit_dataset(
     """Inspect all audio files in *root* and compare them with each other.
 
     Finds files by their *extensions*. Hidden files and directories are left
-    out, and links to directories are not followed.
+    out. Links to directories are not followed, but listed in ``skipped_links``.
 
     Files with the same SHA-256 are duplicates. With *pcm_hash*, so are files
     with the same samples in different containers, such as WAV and FLAC.
@@ -164,14 +168,16 @@ def audit_dataset(
     files with a header, or ``.jsonl`` files. *path_column* holds the path of the
     audio file, absolute or relative to *root* or to the manifest. The splits are
     then checked for identical audio and for common speakers. Speaker IDs come
-    from *speaker_column* (by default ``"speaker"``, if there is one). File names
-    are used only if you give a *speaker_pattern*, a regular expression whose
-    first group, or group ``speaker``, is the ID.
+    from *speaker_column* (by default ``"speaker"``, if there is one). For files
+    without an ID there, you can give a *speaker_pattern*, a regular expression
+    whose first group, or group ``speaker``, is the ID in the path. Otherwise,
+    file names are never used.
 
     With *progress*, a counter is written to stderr.
 
-    Raises ``AudiokitError`` if *root* or a manifest can't be read, or if there
-    are no audio files. Bad audio files are part of the report instead.
+    Raises ``AudiokitError`` if *root* or a manifest can't be read, if there are
+    no audio files, or if none of the files of a manifest exists. Bad audio files
+    are part of the report instead.
     """
     thresholds = thresholds or AuditThresholds()
     pattern = _speaker_regex(speaker_pattern)
@@ -179,13 +185,15 @@ def audit_dataset(
     if not os.path.isdir(base):
         raise AudiokitError(f"Not a directory: {root}")
 
-    names, skipped = _find_files(base, recursive, extensions)
+    names, others, links = _find_files(base, recursive, extensions)
     members: Dict[str, List[Tuple[str, str]]] = {}
     for split, manifest in (splits or {}).items():
         members[split] = _read_split(Path(manifest), base, path_column, speaker_column, pattern)
         names.update(name for name, _ in members[split])
+    skipped = _count(os.path.splitext(name)[1].lower() for name in others - names)
     if not names:
-        raise AudiokitError(f"No audio files found in {root}")
+        hint = f" (skipped: {_skipped_text(skipped, links)})" if skipped or links else ""
+        raise AudiokitError(f"No audio files found in {root}{hint}")
 
     files = []
     for number, name in enumerate(sorted(names), start=1):
@@ -205,7 +213,8 @@ def audit_dataset(
         thresholds=thresholds,
         files=files,
         pcm_hash=pcm_hash,
-        skipped_files=_count(os.path.splitext(name)[1].lower() for name in skipped - names),
+        skipped_files=skipped,
+        skipped_links=links,
         duplicates=_find_duplicates(files),
         same_names=_find_same_names(files),
         leakage=_find_leakage(files, members, splits) if splits else None,
@@ -222,8 +231,10 @@ def audit_dataset(
 # ── Finding files ────────────────────────────────────────────────────────────
 
 
-def _find_files(base: str, recursive: bool, extensions: Iterable[str]) -> Tuple[Set[str], Set[str]]:
-    """Return the audio files and the other files, as names relative to *base*."""
+def _find_files(
+    base: str, recursive: bool, extensions: Iterable[str]
+) -> Tuple[Set[str], Set[str], List[str]]:
+    """Return audio files, other files, and links to directories, as names relative to *base*."""
     wanted = {extension.lower() for extension in extensions}
 
     def fail(exc: OSError) -> None:
@@ -231,13 +242,16 @@ def _find_files(base: str, recursive: bool, extensions: Iterable[str]) -> Tuple[
 
     audio: Set[str] = set()
     other: Set[str] = set()
+    links: List[str] = []
     for folder, subfolders, filenames in os.walk(base, onerror=fail):
         subfolders[:] = [s for s in subfolders if recursive and not s.startswith(".")]
+        paths = [os.path.join(folder, s) for s in subfolders]
+        links += [_name(path, base) for path in paths if os.path.islink(path)]
         for filename in filenames:
             if not filename.startswith("."):
                 is_audio = os.path.splitext(filename)[1].lower() in wanted
                 (audio if is_audio else other).add(_name(os.path.join(folder, filename), base))
-    return audio, other
+    return audio, other, sorted(links)
 
 
 def _name(path: str, base: str) -> str:
@@ -245,7 +259,7 @@ def _name(path: str, base: str) -> str:
 
     Links in the directory part are resolved, so that a file has only one name.
     """
-    folder, filename = os.path.split(os.path.abspath(path))
+    folder, filename = os.path.split(path)
     path = os.path.join(os.path.realpath(folder), filename)
     if path.startswith(os.path.join(base, "")):
         path = os.path.relpath(path, base)
@@ -278,7 +292,7 @@ def _read_split(
     result = []
     columns: Set[str] = set()
     for line, row in _read_rows(manifest):
-        columns.update(key for key in row if key is not None)
+        columns.update(row)
         value = str(row.get(path_column) or "").strip()
         if not value:
             raise AudiokitError(
@@ -288,13 +302,19 @@ def _read_split(
         options = [os.path.join(base, value), os.path.join(manifest.parent, value)]
         name = _name(next(filter(os.path.lexists, options), options[0]), base)
         speaker = row.get(speaker_column or "speaker")
-        speaker = "" if speaker is None else str(speaker).strip()
+        # pandas writes a column of integers as 1.0, 2.0 if one of them is missing
+        speaker = "" if speaker is None else re.sub(r"^(\d+)\.0$", r"\1", str(speaker).strip())
         match = pattern.search(name) if pattern and not speaker else None
         if match:
             speaker = match["speaker" if "speaker" in pattern.groupindex else 1] or ""
         result.append((name, speaker))
     if not result:
         raise AudiokitError(f"The manifest lists no files: {manifest}")
+    if not any(os.path.exists(os.path.join(base, name)) for name, _ in result):
+        raise AudiokitError(
+            f"{manifest}: none of the files exists, neither in {base} nor in "
+            f"{os.path.abspath(manifest.parent)}. The first one is {result[0][0]}"
+        )
     if speaker_column and speaker_column not in columns:
         raise AudiokitError(
             f"{manifest}: no speaker column '{speaker_column}'. Columns: {', '.join(sorted(columns))}"
@@ -309,10 +329,25 @@ def _read_rows(manifest: Path) -> List[Tuple[int, dict]]:
         raise AudiokitError(f"A manifest must be a .csv, .tsv or .jsonl file: {manifest}")
     try:
         with manifest.open(newline="", encoding="utf-8-sig") as f:
-            if suffix != ".jsonl":
-                reader = csv.DictReader(f, delimiter="\t" if suffix == ".tsv" else ",")
-                return [(reader.line_num, row) for row in reader]
-            rows = [(number, json.loads(line)) for number, line in enumerate(f, start=1) if line.strip()]
+            if suffix == ".jsonl":
+                # pandas writes NaN for a missing value
+                rows = [
+                    (number, json.loads(line, parse_constant=lambda _: None))
+                    for number, line in enumerate(f, start=1)
+                    if line.strip()
+                ]
+            else:
+                # An open quote must not swallow the next rows. In .tsv files, transcripts
+                # often have single quotes, and they need no quoting.
+                if suffix == ".tsv":
+                    reader = csv.DictReader(f, delimiter="\t", quoting=csv.QUOTE_NONE)
+                else:
+                    reader = csv.DictReader(f, strict=True)
+                rows = []
+                for row in reader:
+                    if any(row.pop(None, ())):
+                        raise ValueError(f"line {reader.line_num} has more fields than the header")
+                    rows.append((reader.line_num, row))
     except (OSError, ValueError, csv.Error) as exc:
         raise AudiokitError(f"Can't read the manifest {manifest}: {exc}") from exc
     for number, row in rows:
@@ -385,9 +420,10 @@ def _find_duplicates(files: List[AudioReport]) -> List[dict]:
 
 def _find_same_names(files: List[AudioReport]) -> List[dict]:
     result = []
+    files = [f for f in files if f.sha256]  # without missing files
     for filename, group in _group(files, lambda f: f.path.rsplit("/", 1)[-1]).items():
         if len(group) > 1:
-            hashes = {f.pcm_sha256 or f.sha256 or f.path for f in group}
+            hashes = {f.pcm_sha256 or f.sha256 for f in group}
             result.append({
                 "name": filename,
                 "identical_audio": len(hashes) == 1 and group[0].status != "empty",
@@ -492,9 +528,8 @@ def _text_lines(report: DatasetReport) -> List[str]:
     summary = report.summary()
     status = ", ".join(f"{count} {name}" for name, count in summary["status"].items())
     lines = [f"Audio dataset: {_printable(report.root)}", f"  files         {summary['files']} ({status})"]
-    if summary["skipped_files"]:
-        skipped = ", ".join(f"{count} {ext or 'without extension'}" for ext, count in summary["skipped_files"].items())
-        lines.append(f"  not audio     {_printable(skipped)}")
+    if report.skipped_files or report.skipped_links:
+        lines.append(f"  skipped       {_skipped_text(report.skipped_files, report.skipped_links)}")
     spread = summary["duration"]
     if spread:
         lines.append(f"  duration      {_clock(summary['total_duration'])} in total")
@@ -521,6 +556,13 @@ def _text_lines(report: DatasetReport) -> List[str]:
     if report.leakage:
         lines += ["", "Splits"] + _leakage_lines(report.leakage)
     return lines
+
+
+def _skipped_text(files: Dict[str, int], links: List[str]) -> str:
+    parts = [f"{count} {ext or 'without extension'}" for ext, count in files.items()]
+    if links:
+        parts.append(f"{len(links)} links to directories")
+    return _printable(", ".join(parts))
 
 
 def _leakage_lines(leakage: dict) -> List[str]:

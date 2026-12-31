@@ -38,8 +38,8 @@ more memory (except 800 bytes per second of audio for the SNR). Samples are `flo
 | `rms`, `rms_dbfs` | sqrt(Σx² / N) over all channels; 20 log10(rms) | A full-scale sine has -3 dBFS. This is not loudness (LUFS), and silence in the recording lowers it |
 | `dc_offset` | Mean of each channel; the one furthest from zero, with its sign | Short or very low-pitched recordings have a mean that is not zero without any offset |
 | `clipping_ratio` | Part of the *N* samples that are in a **run of 3 or more** samples of one channel with \|x\| ≥ `clip_level` | See below |
-| `silence_ratio` | Part of the recording in 20 ms frames with a mean power (over all channels) below `silence_dbfs` | An absolute level: a quiet recording can be "silent", and background noise is not |
-| `snr_db` | `estimate_snr` of audiokit, on the mean of all channels, with 20 ms windows every 10 ms: mean log energy of the loudest quarter of the frames minus that of the quietest quarter | An estimate for speech with pauses. A steady tone, music, or speech without pauses gives a low value although it is clean. Pauses of digital silence give a very high one |
+| `silence_ratio` | Part of the recording in 20 ms frames with a power below `silence_dbfs`: mean of (*x* - mean of the channel in this frame)² over all channels | An absolute level: a quiet recording can be "silent", and background noise is not. An offset does not matter |
+| `snr_db` | `estimate_snr` of audiokit, on the mean of all channels, with 20 ms windows every 10 ms: mean log energy of the loudest quarter of the frames minus that of the quietest quarter | An estimate for speech with pauses. A steady tone, music, or speech without pauses gives a low value although it is clean. **Digital silence** (zero padding, noise gates) counts as the noise, so 50 ms of it can already make the value much too high, and a noisy file then passes `min_snr_db`. Do not trust values from about 90 dB |
 | `non_finite` | Number of NaN and infinite samples (float files only) | They are left out of `peak`, `rms` and `dc_offset`, and count as 0 in the other measurements |
 | `sha256` | SHA-256 of the file | |
 | `pcm_sha256` | With `pcm_hash=True`: SHA-256 of the sample rate, the number of channels, and the decoded samples | See [Duplicates](#duplicates) |
@@ -63,8 +63,8 @@ exactly full scale can be counted although it is not clipped.
 | `corrupted` | Damaged or cut off: the header announces more data than there is, or decoding fails |
 
 `error` says what is wrong. Some damage can't be seen: random bytes inside PCM data are valid
-samples, a cut-off Ogg file can look like a shorter one, and for an MP3 with a variable bit rate
-and no Xing header the length is an estimate of libsndfile.
+samples, a cut-off Ogg file can look like a shorter one, and an MP3 without a Xing or Info header
+does not say how long it is. For such an MP3 with a variable bit rate, the length can also be wrong.
 
 ## Warnings
 
@@ -95,7 +95,9 @@ audit_dataset("dataset/", thresholds=AuditThresholds(min_duration=1.0, max_durat
 ```
 
 `--fail-on` makes the command exit with status 3 if there are certain warnings, for example in a
-training script. Status 1 is an error, and 2 a wrong command line.
+training script. Status 1 is an error, and 2 a wrong command line. A check that you name but that
+was not done, such as `speaker_overlap` without speaker IDs, is an error too; `any` means all
+checks that were done.
 
 ```bash
 audiokit audit ./dataset --quiet --fail-on corrupted,split_leakage,speaker_overlap && python train.py
@@ -112,8 +114,8 @@ Both are exact. A copy that was resampled, trimmed, changed in level, or compres
 codec is **not** found. Files without samples are never duplicates.
 
 `same_names` lists file names that are used in several directories. This is only a note, because
-names such as `s1/001.wav` and `s2/001.wav` are normal; `identical_audio` says if the audio is the
-same as well.
+names such as `s1/001.wav` and `s2/001.wav` are normal. `identical_audio` says if the files are
+duplicates as defined above, so without `pcm_hash` a WAV and a FLAC copy are "different".
 
 ## Leakage between splits
 
@@ -127,8 +129,12 @@ audit_dataset("dataset/", splits={"train": "train.csv", "test": "test.csv"}, spe
 
 A manifest is a `.csv` or `.tsv` file with a header, or a `.jsonl` file with one object per line.
 `path_column` (default `file`) has the path, absolute or relative to the dataset or, if it does not
-exist there, to the manifest. Files that are listed but missing are `unreadable`. In Python, the
-splits can have any names.
+exist there, to the manifest. In Python, the splits can have any names.
+
+Files that are listed but missing are `unreadable`, with the path relative to the dataset. If the
+same missing path is in two manifests, it counts as one file (`"match": "path"`). It is an error if
+*none* of the files of a manifest exists, or if a row has more fields than the header. Quotes are
+normal characters in `.tsv` files, because transcripts often have single ones.
 
 `leakage` has the evidence for every overlap:
 
@@ -142,9 +148,10 @@ or fewer than two splits have speaker IDs. `files_without_speaker` says how many
 could not be compared.
 
 Speaker IDs come from `speaker_column` (by default `speaker`, if the manifest has it) and are
-compared as text: `s1` and `S1` are different. audiokit never guesses them from file names. If your
+compared as text: `s1` and `S1` are different. Only `1.0` is the same as `1`, because pandas writes
+integers like this if a value is missing. audiokit never guesses them from file names. If your
 names contain the ID, say how with a regular expression; its first group, or the group `speaker`, is
-the ID. A value in the manifest comes first.
+the ID. It is used for files without an ID in the manifest.
 
 ```bash
 audiokit audit ./dataset --train train.csv --test test.csv --speaker-pattern '^(spk[0-9]+)/'
@@ -153,6 +160,6 @@ audiokit audit ./dataset --train train.csv --test test.csv --speaker-pattern '^(
 ## Which files are checked
 
 Files with the extensions in `audiokit.audit.AUDIO_EXTENSIONS`, plus all files in the manifests.
-Hidden files and directories are left out, and links to directories are not followed. Other files are
-counted per extension in `skipped_files`, so that you notice, for example, `.m4a` files, which
-libsndfile can't read.
+Hidden files and directories are left out. Links to directories are not followed, but listed in
+`skipped_links`. Other files are counted per extension in `skipped_files`, so that you notice, for
+example, `.m4a` files, which libsndfile can't read.

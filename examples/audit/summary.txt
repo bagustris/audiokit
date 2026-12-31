@@ -1,6 +1,6 @@
 Audio dataset: dataset
   files         22 (1 corrupted, 1 empty, 19 ok, 1 unreadable)
-  not audio     3 .csv
+  skipped       3 .csv
   duration      0:01:10.0 in total
   per file      min 0.05 s, p5 1.81 s, p25 2.00 s, p50 2.00 s, p75 2.75 s, p95 5.70 s, max 30.00 s, mean 3.69 s
   sample rates  8000 Hz: 1, 16000 Hz: 18
@@ -8,7 +8,7 @@ Audio dataset: dataset
   formats       FLAC/PCM_16: 1, WAV/FLOAT: 1, WAV/PCM_16: 16, WAV/ULAW: 1
 
 Warnings
-  unreadable           1  can't be opened as audio: problems/not_audio.wav
+  unreadable           1  missing, or can't be opened as audio: problems/not_audio.wav
   corrupted            1  damaged or cut off: problems/cut_off.wav
   empty                1  no samples: problems/empty.wav
   non_finite           1  NaN or infinite samples: problems/nan.wav

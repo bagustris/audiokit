@@ -59,6 +59,9 @@ def test_dataset_without_audio_is_an_error(tmp_path):
         audit_dataset(tmp_path)
     with pytest.raises(AudiokitError, match="Not a directory"):
         audit_dataset(tmp_path / "missing")
+    (tmp_path / "talk.m4a").touch()
+    with pytest.raises(AudiokitError, match=r"\(skipped: 1 \.m4a\)"):
+        audit_dataset(tmp_path)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="needs symbolic links")
@@ -66,6 +69,17 @@ def test_broken_link_is_reported(dataset):
     dataset("a.wav")
     (dataset.root / "b.wav").symlink_to("missing.wav")
     assert audit_dataset(dataset.root).issues == {"unreadable": ["b.wav"]}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs symbolic links")
+def test_linked_directories_are_reported(dataset, tmp_path):
+    dataset("a.wav")
+    write_mono_wav(tmp_path / "other" / "b.wav", _tone(300.0), SR)
+    (dataset.root / "more").symlink_to(tmp_path / "other")
+    report = audit_dataset(dataset.root)
+    assert ([f.path for f in report.files], report.skipped_links) == (["a.wav"], ["more"])
+    assert report.to_dict()["summary"]["skipped_links"] == ["more"]
+    assert "skipped       1 links to directories" in str(report)
 
 
 # ── Summary ──────────────────────────────────────────────────────────────────
@@ -149,6 +163,19 @@ def test_same_samples_in_different_formats_need_pcm_hash(dataset):
     assert audit_dataset(dataset.root).duplicates == []
     (group,) = audit_dataset(dataset.root, pcm_hash=True).duplicates
     assert (group["match"], group["files"]) == ("pcm", ["a.flac", "a.wav"])
+
+
+def test_identical_names_with_the_same_samples_or_without_a_file(dataset, tmp_path):
+    samples = (_tone() * 32767).astype(np.int16)
+    for folder, subtype in (("s1", "PCM_16"), ("s2", "PCM_24")):
+        (dataset.root / folder).mkdir()
+        sf.write(str(dataset.root / folder / "a.wav"), samples, SR, subtype=subtype)
+    manifest = _manifest(tmp_path, "train", [("s1/a.wav", ""), ("gone1/b.wav", ""), ("gone2/b.wav", "")])
+    for pcm_hash in (False, True):
+        report = audit_dataset(dataset.root, pcm_hash=pcm_hash, splits={"train": manifest})
+        assert report.same_names == [
+            {"name": "a.wav", "identical_audio": pcm_hash, "files": ["s1/a.wav", "s2/a.wav"]}
+        ]
 
 
 def test_empty_files_are_not_duplicates(dataset):
@@ -255,13 +282,66 @@ def test_manifest_formats_and_paths(dataset, tmp_path):
 
 
 def test_file_that_is_missing_but_listed_twice(dataset, tmp_path):
-    dataset("a.wav")
-    splits = {split: _manifest(tmp_path, split, [("gone.wav", "")]) for split in ("train", "test")}
+    dataset("a.wav"), dataset("b.wav", _tone(300.0))
+    splits = {
+        "train": _manifest(tmp_path, "train", [("a.wav", ""), ("gone.wav", "")]),
+        "test": _manifest(tmp_path, "test", [("b.wav", ""), ("gone.wav", "")]),
+    }
     report = audit_dataset(dataset.root, splits=splits)
     assert report.issues == {"unreadable": ["gone.wav"], "split_leakage": ["gone.wav"]}
     assert report.leakage["identical_audio"] == [
         {"match": "path", "hash": None, "splits": {"train": ["gone.wav"], "test": ["gone.wav"]}}
     ]
+
+
+def test_empty_file_that_is_listed_twice(dataset, tmp_path):
+    dataset("a.wav"), dataset("b.wav"), dataset("copy_in_no_split.wav")
+    (dataset.root / "empty.wav").touch()
+    splits = {
+        "train": _manifest(tmp_path, "train", [("a.wav", ""), ("empty.wav", "")]),
+        "test": _manifest(tmp_path, "test", [("b.wav", ""), ("empty.wav", "")]),
+    }
+    report = audit_dataset(dataset.root, splits=splits)
+    assert report.issues["split_leakage"] == ["a.wav", "b.wav", "empty.wav"]
+    assert report.issues["duplicate"] == ["a.wav", "b.wav", "copy_in_no_split.wav"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs symbolic links")
+def test_paths_through_links(dataset, tmp_path):
+    """A file has one name, and ".." is relative to the target of a link, as for ``open``."""
+    dataset("wavs/a.wav")
+    (dataset.root / "meta").mkdir()
+    _manifest(dataset.root / "meta", "train", [("../wavs/a.wav", "")])
+    (tmp_path / "exp").mkdir()
+    (tmp_path / "exp" / "meta").symlink_to(dataset.root / "meta")
+    (dataset.root / "link").symlink_to(dataset.root / "wavs")
+    splits = {
+        "train": tmp_path / "exp" / "meta" / "train.csv",
+        "test": _manifest(tmp_path, "test", [("link/a.wav", "")]),
+    }
+    report = audit_dataset(dataset.root, splits=splits)
+    assert [(f.path, f.status, f.splits) for f in report.files] == [("wavs/a.wav", "ok", ["train", "test"])]
+
+
+def test_quotes_in_transcripts_do_not_swallow_rows(dataset, tmp_path):
+    for number in range(3):
+        dataset(f"{number}.wav", _tone(200.0 + 50 * number))
+    text = 'file\ttext\tspeaker\n0.wav\t"Hello, he said.\tx\n1.wav\t"Yes" is short\ty\n2.wav\tok\tz\n'
+    (tmp_path / "train.tsv").write_text(text)
+    report = audit_dataset(dataset.root, splits={"train": tmp_path / "train.tsv"})
+    assert [f.speakers for f in report.files] == [["x"], ["y"], ["z"]]
+
+
+def test_speaker_ids_from_pandas(dataset, tmp_path):
+    """Integers with missing values become 1.0 and NaN."""
+    for number in range(4):
+        dataset(f"{number}.wav", _tone(200.0 + 50 * number))
+    (tmp_path / "train.jsonl").write_text('{"file": "0.wav", "speaker": NaN}\n{"file": "1.wav", "speaker": 1.0}\n')
+    (tmp_path / "test.jsonl").write_text('{"file": "2.wav", "speaker": NaN}\n{"file": "3.wav", "speaker": 1}\n')
+    splits = {split: tmp_path / f"{split}.jsonl" for split in ("train", "test")}
+    leakage = audit_dataset(dataset.root, splits=splits).leakage
+    assert leakage["speaker_overlap"] == [{"speaker": "1", "splits": {"train": ["1.wav"], "test": ["3.wav"]}}]
+    assert leakage["splits"]["train"]["files_without_speaker"] == 1
 
 
 def test_one_split_is_not_compared(dataset, tmp_path):
@@ -274,6 +354,9 @@ def test_one_split_is_not_compared(dataset, tmp_path):
     ("m.csv", "path\na.wav\n", {}, r"line 2: no value for the path column 'file'\. Columns: path"),
     ("m.csv", "file,speaker\na.wav,x\n,y\n", {}, "line 3"),
     ("m.csv", "file\n", {}, "lists no files"),
+    ("m.csv", "file\ndata/x.wav\ny.wav\n", {}, "none of the files exists.* The first one is data/x.wav"),
+    ("m.csv", "file,text,speaker\na.wav,well, yes,s1\n", {}, "line 2 has more fields than the header"),
+    ("m.csv", 'file,text\na.wav,"Hello\nb.wav,x\n', {}, "unexpected end of data"),
     ("m.csv", "file\na.wav\n", {"speaker_column": "speaker"}, "no speaker column 'speaker'"),
     ("m.jsonl", "[1]\n", {}, "line 1: expected a JSON object"),
     ("m.jsonl", "{\n", {}, "Can't read the manifest"),
@@ -359,6 +442,15 @@ def test_report_that_cannot_be_written(dataset, tmp_path):
     (tmp_path / "file").touch()
     with pytest.raises(AudiokitError, match="Can't write the report"):
         audit_dataset(dataset.root).to_json(tmp_path / "file" / "report.json")
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="needs /dev/full")
+def test_full_disk_is_an_error_without_traceback(dataset):
+    dataset("a.wav")
+    report = audit_dataset(dataset.root)
+    for write in (report.to_json, report.to_csv):
+        with pytest.raises(AudiokitError, match="Can't write the report"):
+            write("/dev/full")
 
 
 def test_text_summary(messy):

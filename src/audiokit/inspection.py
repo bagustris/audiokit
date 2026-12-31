@@ -32,12 +32,14 @@ _FULL_SCALE = {
 }
 
 # libsndfile reads a file that was cut off without an error, but its log says
-# e.g. "data : 64000 (should be 31978)". Programs that write to a pipe can't know
-# the size and put a placeholder from _UNKNOWN_SIZE on into the header.
+# e.g. "data : 64000 (should be 31978)".
 _CUT_OFF = re.compile(
-    r"^\s*(?:data|SSND|Data Size|riff)\s*:\s*(\d+) \(should be (\d+)\)", re.MULTILINE
+    r"^\s*(?:data|SSND|Data Size|riff|Riff size)\s*:\s*(\d+) \(should be (\d+)\)", re.MULTILINE
 )
-_UNKNOWN_SIZE = 0x7FFFF000
+# Programs that write to a pipe can't know the size. They put one of these into the
+# header, up to 0x1000 more or less, because it has to fit the sample size.
+_PLACEHOLDERS = (0x7F000000, 0x7FFFF000, 0xFFFFF000)
+_NIST_SAMPLES = re.compile(rb"^sample_count -i (\d+)", re.MULTILINE)
 _MALFORMED_FILE = 3  # libsndfile error code
 
 
@@ -190,6 +192,11 @@ def _decode(
         if cut_off:
             report.status, report.error = "corrupted", f"Cut off: {cut_off} bytes are missing"
             return
+        announced = _NIST_SAMPLES.search(_read_start(path, 1024)) if f.format == "NIST" else None
+        if announced and int(announced[1]) > f.frames:  # libsndfile ignores this field
+            report.status = "corrupted"
+            report.error = f"Cut off: only {f.frames} of {int(announced[1])} samples"
+            return
 
         meter = _Meter(f, thresholds, pcm_hash)
         try:
@@ -200,7 +207,7 @@ def _decode(
             report.status = "corrupted"
             report.error = f"Decoding fails between samples {meter.frames} and {end} of {f.frames}"
             return
-        if meter.frames < f.frames:
+        if meter.frames < f.frames and not _length_is_estimated(path, f.subtype):
             report.status = "corrupted"
             report.error = f"Only {meter.frames} of {f.frames} samples can be decoded"
         elif meter.frames == 0:
@@ -211,10 +218,29 @@ def _decode(
 
 def _missing_bytes(log: str) -> int:
     for announced, present in _CUT_OFF.findall(log):
-        missing = int(announced) - int(present)
-        if missing > 1 and int(announced) < _UNKNOWN_SIZE:  # 1 can be the padding
+        size, missing = int(announced), int(announced) - int(present)
+        unknown = size >= 2**62 or any(abs(size - value) <= 0x1000 for value in _PLACEHOLDERS)
+        if missing > 1 and not unknown:  # 1 can be the padding
             return missing
     return 0
+
+
+def _read_start(path: "Path | str", size: int, offset: int = 0) -> bytes:
+    with open(path, "rb") as f:
+        f.seek(offset)
+        return f.read(size)
+
+
+def _length_is_estimated(path: "Path | str", subtype: str) -> bool:
+    """Whether this is an MP3 without a Xing or Info header, which has the exact length."""
+    if subtype != "MPEG_LAYER_III":
+        return False
+    start = _read_start(path, 10)
+    tag = 0
+    if start.startswith(b"ID3") and len(start) == 10:  # 4 x 7 bits
+        tag = 10 + sum(byte << shift for byte, shift in zip(start[6:], (21, 14, 7, 0)))
+    first_frame = _read_start(path, 200, tag)
+    return b"Xing" not in first_frame and b"Info" not in first_frame
 
 
 class _Meter:
@@ -237,7 +263,7 @@ class _Meter:
         self.square_sum = 0.0
         self.clipped = 0
         self.clip_run = [0] * self.channels  # samples at the end of the last block
-        self.silent = 0
+        self.silent = 0  # samples per channel
 
         self.hop = max(1, self.frame_length // 2)
         self.snr = SNREstimator([], f.samplerate, self.frame_length, self.hop)
@@ -264,14 +290,17 @@ class _Meter:
             self.sum += block.sum(axis=0)
             power = np.square(block).sum(axis=1)
             self.square_sum += float(power.sum())
-            self._add_silence(power)
+            self._add_silence(block, power)
             self._add_clipping(magnitude >= self.clip_level)
             self._add_energies(block.mean(axis=1))
 
-    def _add_silence(self, power: np.ndarray) -> None:
-        starts = np.arange(0, len(power), self.frame_length)
-        lengths = np.diff(starts, append=len(power))
+    def _add_silence(self, block: np.ndarray, power: np.ndarray) -> None:
+        starts = np.arange(0, len(block), self.frame_length)
+        lengths = np.diff(starts, append=len(block))
         mean_power = np.add.reduceat(power, starts) / (lengths * self.channels)
+        # Without the DC part: a muted input with an offset is silent too.
+        means = np.add.reduceat(block, starts, axis=0) / lengths[:, None]
+        mean_power -= np.square(means).mean(axis=1)
         self.silent += int(lengths[mean_power < self.silence_power].sum())
 
     def _add_clipping(self, loud: np.ndarray) -> None:
@@ -308,7 +337,7 @@ class _Meter:
         report.frames = self.frames
         report.duration = self.frames / self.sample_rate
         report.non_finite = samples - finite
-        report.silence_ratio = self.silent / samples
+        report.silence_ratio = self.silent / self.frames
         clipped = self.clipped + sum(run for run in self.clip_run if run >= _CLIP_RUN)
         report.clipping_ratio = clipped / samples
         if self.pcm is not None:
@@ -319,9 +348,10 @@ class _Meter:
         report.rms = _finite(math.sqrt(self.square_sum / finite))
         means = self.sum / np.maximum(self.finite, 1)
         report.dc_offset = _finite(means[np.argmax(np.abs(means))])
-        if self.log_energies and self.peak > 0:
+        if self.log_energies:
             energies = np.concatenate(self.log_energies)
-            if np.isfinite(energies).all():
+            silent = energies.max() <= math.log(SNREstimator._ENERGY_FLOOR)
+            if np.isfinite(energies).all() and not silent:
                 report.snr_db = self.snr._compare_quartiles(energies)[0]
 
 

@@ -25,6 +25,7 @@
     "skipped_files": {
       ".csv": 3
     },
+    "skipped_links": [],
     "total_duration": 70.05,
     "duration": {
       "min": 0.05,
@@ -428,7 +429,7 @@
       "silence_ratio": 0.0,
       "snr_db": 43.3121363,
       "non_finite": 10,
-      "sha256": "b19d23a9c266168cfbe3ff51c44be687f6e05e0ac34520dd3c9de61973472fa2",
+      "sha256": "8346734de751d2c76ab4b65e916dfaed09e1ba57edc651140204114b2762c228",
       "pcm_sha256": "b5fdceaff8e36c018610203f4ef80c79790eebf2a97c2ca0a1326ed773a30256",
       "splits": [],
       "speakers": [],

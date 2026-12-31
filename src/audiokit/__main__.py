@@ -3,10 +3,10 @@
 import argparse
 import os
 import sys
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from . import __version__
-from .audit import ISSUES, audit_dataset
+from .audit import ISSUES, DatasetReport, audit_dataset
 from .cli import run_cli
 from .errors import AudiokitError
 from .inspection import AuditThresholds
@@ -63,7 +63,7 @@ def _add_audit_parser(commands) -> argparse.ArgumentParser:  # noqa: ANN001
     splits.add_argument("--speaker-column", metavar="NAME",
                         help="column with the speaker ID (default: speaker, if there is one)")
     splits.add_argument("--speaker-pattern", metavar="REGEX",
-                        help="take the speaker ID from the path instead, e.g. '(spk[0-9]+)/'")
+                        help="take the speaker ID from the path if the manifest has none, e.g. '(spk[0-9]+)/'")
 
     defaults = AuditThresholds()
     limits = parser.add_argument_group("limits", "heuristics; 'none' turns a warning off")
@@ -82,7 +82,7 @@ def _codes(text: str) -> List[str]:
     unknown = [code for code in codes if code not in ISSUES and code != "any"]
     if unknown:
         raise argparse.ArgumentTypeError(f"unknown code {', '.join(map(repr, unknown))}")
-    return list(ISSUES) if "any" in codes else codes
+    return codes
 
 
 def _number_or_none(text: str) -> Optional[float]:
@@ -96,6 +96,8 @@ def _audit(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     for path in filter(None, (args.output, args.csv)):  # before hours of work
         if os.path.isdir(path):
             raise AudiokitError(f"Can't write the report: {path} is a directory")
+    if args.output and args.csv and os.path.realpath(args.output) == os.path.realpath(args.csv):
+        parser.error("--output and --csv are the same file")
     manifests = {split: getattr(args, split) for split in ("train", "validation", "test")}
     try:
         thresholds = AuditThresholds(
@@ -117,17 +119,33 @@ def _audit(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     except ValueError as exc:  # a threshold or the speaker pattern
         parser.error(str(exc))
 
-    if not args.quiet:
-        _print(str(report))
-    if args.output:
+    if args.output:  # first, because printing fails if e.g. "| head" ends early
         report.to_json(args.output)
     if args.csv:
         report.to_csv(args.csv)
+    if not args.quiet:
+        _print(str(report))
 
-    failed = [code for code in args.fail_on if code in report.issues]
+    failed = [code for code in report.issues if code in args.fail_on or "any" in args.fail_on]
     if failed:
         print(f"failed: {', '.join(failed)}", file=sys.stderr)
         sys.exit(EXIT_QUALITY)
+    for code, reason in _not_checked(report).items():
+        if code in args.fail_on:  # silence would look like a pass
+            raise AudiokitError(f"--fail-on {code} was not checked: {reason}")
+
+
+def _not_checked(report: DatasetReport) -> Dict[str, str]:
+    """Return the warnings that this audit could not give, with the reason."""
+    leakage = report.leakage or {}
+    reasons = {}
+    if report.thresholds.min_snr_db is None:
+        reasons["low_snr"] = "it needs --min-snr-db"
+    if leakage.get("identical_audio") is None:
+        reasons["split_leakage"] = "it needs the manifests of two splits"
+    if leakage.get("speaker_overlap") is None:
+        reasons["speaker_overlap"] = "it needs two splits with speaker IDs"
+    return reasons
 
 
 def _print(text: str) -> None:

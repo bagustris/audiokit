@@ -76,13 +76,30 @@ def test_splits(data, tmp_path, capsys):
     (tmp_path / "train.csv").write_text("path,who\na.wav,x\n")
     (tmp_path / "test.csv").write_text("path,who\nsub/b.wav,x\n")
     args = ["audit", data, "--train", tmp_path / "train.csv", "--test", tmp_path / "test.csv", "--path-column", "path"]
-    main([*map(str, args), "--fail-on", "split_leakage,speaker_overlap"])
+    main([*map(str, args), "--fail-on", "split_leakage"])
     assert "speaker overlap: not checked" in capsys.readouterr().out
     assert _exit_code(*args, "--speaker-column", "who", "--fail-on", "split_leakage,speaker_overlap") == 3
     assert "x - train: a.wav; test: sub/b.wav" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("code", ["low_snr", "split_leakage", "speaker_overlap"])
+def test_fail_on_something_that_was_not_checked(data, tmp_path, capsys, code):
+    """It must not look like a pass."""
+    args = ["audit", data, "--quiet", "--output", tmp_path / "r.json", "--fail-on"]
+    assert _exit_code(*args, code) == 1
+    assert f"error: --fail-on {code} was not checked: it needs" in capsys.readouterr().err
+    assert (tmp_path / "r.json").exists()
+    assert _exit_code(*args, "any") == 3                                     # any = all that were checked
+
+
+def test_reports_are_written_before_printing(data, tmp_path, monkeypatch):
+    monkeypatch.setattr("audiokit.__main__._print", lambda text: sys.exit("closed pipe"))
+    assert _exit_code("audit", data, "--output", tmp_path / "r.json", "--csv", tmp_path / "f.csv") == "closed pipe"
+    assert (tmp_path / "r.json").exists() and (tmp_path / "f.csv").exists()
+
+
 @pytest.mark.parametrize("args, message", [
+    (["--output", "x", "--csv", "./x"], "are the same file"),
     (["--fail-on", "noise"], "unknown code 'noise'"),
     (["--max-silence-ratio", "2"], "max_silence_ratio must be at most 1"),
     (["--min-duration", "x"], "not a number or 'none': 'x'"),

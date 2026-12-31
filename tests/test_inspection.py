@@ -63,6 +63,23 @@ def test_last_short_frame_counts_by_its_length(tmp_path):
     assert _inspect(tmp_path, signal).silence_ratio == pytest.approx(80 / 400)
 
 
+def test_silence_in_all_channels(tmp_path):
+    left = np.append(make_sine(200.0, 0.5, SR), np.zeros(SR // 2, np.float32))
+    assert _inspect(tmp_path, np.stack([left, left], axis=1)).silence_ratio == 0.5
+    for channels in (2, 6):
+        report = _inspect(tmp_path, np.zeros((SR, channels)))
+        assert (report.silence_ratio, report.issues) == (1, ["silent"])
+        for level, ratio in ((-61, 1), (-59, 0)):                            # a sine has 3 dB less than its peak
+            tone = make_sine(200.0, 1.0, SR, 10 ** ((level + 3.01) / 20), dtype=np.float64)
+            assert _inspect(tmp_path, np.stack([tone] * channels, axis=1)).silence_ratio == ratio
+
+
+def test_muted_input_with_an_offset_is_silent(tmp_path):
+    noise = make_noise(1.0, SR, 1e-4)
+    assert _inspect(tmp_path, noise + 0.005).issues == ["silent"]
+    assert _inspect(tmp_path, np.stack([noise + 0.005, noise - 0.005], axis=1)).issues == ["silent"]
+
+
 def test_clipping_ratio_is_the_part_of_flat_peaks(tmp_path):
     signal = np.clip(make_sine(200.0, 1.0, SR, amplitude=2.0, dtype=np.float64), -1, 1)
     expected = np.count_nonzero(np.abs(signal) == 1) / len(signal)          # about 2/3
@@ -84,6 +101,13 @@ def test_clipped_runs_need_three_samples(tmp_path):
     signal[20:23] = -1.0
     signal[30], signal[31], signal[32] = 1.0, -1.0, 1.0
     assert _inspect(tmp_path, signal).clipping_ratio == pytest.approx(6 / 100)
+
+
+def test_clipped_run_at_the_end(tmp_path):
+    for length, ratio in ((2, 0), (10, 0.01)):
+        signal = np.zeros(1000)
+        signal[-length:] = 1
+        assert _inspect(tmp_path, signal).clipping_ratio == ratio
 
 
 def test_dc_offset_of_the_worst_channel(tmp_path):
@@ -123,6 +147,18 @@ def test_non_finite_samples_are_counted_and_left_out(tmp_path):
     assert (report.non_finite, report.issues) == (3, ["non_finite"])
     assert report.peak == pytest.approx(0.5, abs=1e-6)
     assert report.rms == pytest.approx(0.5 / math.sqrt(2), abs=1e-4)
+
+
+def test_averages_are_over_finite_samples(tmp_path):
+    signal = np.full(1000, 0.5, np.float32)
+    signal[::2] = np.nan
+    report = _inspect(tmp_path, signal)
+    assert (report.rms, report.dc_offset) == (0.5, 0.5)
+
+
+def test_channels_that_cancel_out_have_no_snr(tmp_path):
+    left = make_sine(200.0, 1.0, SR, 0.5)
+    assert _inspect(tmp_path, np.stack([left, -left], axis=1)).snr_db is None
 
 
 def test_only_non_finite_samples(tmp_path):
@@ -209,10 +245,16 @@ def test_named_pipe_does_not_block(tmp_path):
     assert _status(tmp_path / "pipe.wav") == ("unreadable", "Not a regular file")
 
 
-@pytest.mark.parametrize("name", ["a.wav", "a.aiff", "a.au", "a.flac"])
-def test_file_that_was_cut_off_is_corrupted(tmp_path, name):
+needs_mp3 = pytest.mark.skipif(not sf.check_format("MP3"), reason="libsndfile without MP3")
+
+
+@pytest.mark.parametrize("name, format", [
+    ("a.wav", "WAV"), ("a.wav", "RF64"), ("a.w64", "W64"), ("a.aiff", "AIFF"), ("a.au", "AU"), ("a.flac", "FLAC"),
+    ("a.sph", "NIST"), pytest.param("a.mp3", "MP3", marks=needs_mp3),
+])
+def test_file_that_was_cut_off_is_corrupted(tmp_path, name, format):
     path = tmp_path / name
-    sf.write(str(path), make_noise(3.0, SR, 0.1), SR)
+    sf.write(str(path), make_noise(3.0, SR, 0.1), SR, format=format)
     assert _status(path) == ("ok", "")
     path.write_bytes(path.read_bytes()[: path.stat().st_size // 2])
     assert _status(path)[0] == "corrupted"
@@ -226,7 +268,20 @@ def test_damaged_flac_is_corrupted(tmp_path):
     assert _status(path) == ("corrupted", "Decoding fails between samples 65600 and 131200 of 160000")
 
 
-@pytest.mark.parametrize("size", [0xFFFFFFFF, 0x7FFFFFFF, 0x7FFFF000])
+@needs_mp3
+@pytest.mark.parametrize("tag", [b"", b"ID3\x04\0\0" + bytes([0, 0, 2, 0]) + bytes(256)])
+def test_mp3_without_a_length_is_not_called_corrupted(tmp_path, tag):
+    """libsndfile then estimates the length from the file size, often too long."""
+    path = tmp_path / "a.mp3"
+    sf.write(str(path), make_noise(3.0, 44100, 0.1), 44100, bitrate_mode="CONSTANT", compression_level=0.5)
+    data = path.read_bytes()
+    second_frame = data.index(data[:2], 100)                                 # the first one is the Info header
+    assert b"Info" in data[:second_frame]
+    path.write_bytes(tag + data[second_frame:])
+    assert _status(path) == ("ok", "")
+
+
+@pytest.mark.parametrize("size", [0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 0x7FFFF000, 0x7FFFEFFC, 0x7F000008])
 def test_unknown_size_in_the_header_is_not_corruption(tmp_path, size):
     """ffmpeg and sox write such a size when they write to a pipe."""
     path = _write(tmp_path / "a.wav", make_sine(200.0, 1.0, SR), subtype="PCM_16")
@@ -236,6 +291,15 @@ def test_unknown_size_in_the_header_is_not_corruption(tmp_path, size):
     path.write_bytes(data)
     assert _status(path) == ("ok", "")
     assert inspect_audio(path).frames == SR
+
+
+def test_large_file_that_was_cut_off(tmp_path):
+    path = _write(tmp_path / "a.wav", make_sine(200.0, 1.0, SR), subtype="PCM_16")
+    data = bytearray(path.read_bytes())
+    at = data.index(b"data") + 4
+    data[at : at + 4] = (3_000_000_000).to_bytes(4, "little")
+    path.write_bytes(data)
+    assert _status(path) == ("corrupted", f"Cut off: {3_000_000_000 - 2 * SR} bytes are missing")
 
 
 def test_flac_of_unknown_length_is_not_called_corrupted(tmp_path):
