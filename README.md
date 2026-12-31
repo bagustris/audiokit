@@ -53,7 +53,7 @@ from audiokit import (
 | | `resample` | Polyphase Kaiser (β=14, ~90 dB) resample; linear fallback | sherox |
 | | `mic_stream` | Callback+queue microphone capture (needs `[mic]`) | sherox |
 | | `pipe_stream` | Raw 16-bit PCM from a stream/stdin → float32 chunks (injectable for tests) | sherox |
-| `audiokit.download` | `download_file` | `http(s)://`/`file://` download with resume + optional SHA-256 verification; `dest` appears only when complete (`<dest>.part` until then) | sherox `utils.py` + Priority 2 |
+| `audiokit.download` | `download_file` | `http(s)://`/`file://` download with resume + optional SHA-256 verification; `dest` appears only when complete (`<dest>.part` until then). Safe to call for the same `dest` from several threads or processes | sherox `utils.py` + Priority 2 |
 | | `sha256_of` / `verify_sha256` | File digest helpers used by model integrity manifests | Priority 2 |
 | | `safe_tar_members` | Path-traversal-safe tar member filter (`filter="data"` for Py<3.12) | sherox |
 | `audiokit.integrity` | `create_manifest` / `verify_integrity` | Shared manifest format for model/fixture integrity | Priority 2 / §7.5 |
@@ -93,6 +93,11 @@ download_file(
     sha256="<expected-sha256-hex>",
 )
 ```
+
+Pass `sha256` whenever you can. Without it, every call downloads the file again, and an
+interrupted download is resumed only if the server confirms with a strong `ETag` that the
+file has not changed. If the server sends a strong `ETag`, a resume needs the same URL and
+`ETag` with `sha256` too.
 
 ```python
 # Write a segment bridge CSV (sherox/coughkit -> nkululeko)
@@ -136,7 +141,8 @@ uv run --with pytest pytest -q       # all offline & deterministic
 | File | Covers |
 |------|--------|
 | `test_io.py` | round-trip chunked read, resample-on-read, duration, mono enforcement, `channels` option, `resample`, `pipe_stream` EOF + padding |
-| `test_download.py` | fresh HTTP download, resume, truncated and stalled transfers, restart when server ignores `Range`, bad-URL error, tar traversal filtering, SHA-256 verification |
+| `test_download.py` | fresh HTTP download, resume, truncated and stalled transfers, file or URL changed after an interruption, wrong answers to a `Range` request, bad-URL error, tar traversal filtering, SHA-256 verification |
+| `test_download_concurrent.py` | threads and processes that download to the same `dest`, killed process, failed move, file system without locks |
 | `test_integrity.py` | manifest creation and integrity verification |
 | `test_contract.py` | feature-contract read/write and model-feature-name validation |
 | `test_segment.py` | segment CSV read/write and audformat-style index conversion |
