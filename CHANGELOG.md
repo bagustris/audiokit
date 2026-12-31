@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `inspect_audio` measures one audio file, and `audit_dataset` checks a whole dataset:
+  statistics, quality warnings with configurable limits, duplicates, and identical audio
+  or common speakers in several splits. Reports as text, JSON and CSV. See `docs/audit.md`.
+- The command `audiokit audit` (also `python -m audiokit audit`), the first command of the
+  package.
 - `render_mic_level` accepts an optional `suffix`, shown after the energy value
   (e.g. a running event count).
 - Tests for `render_mic_level`.

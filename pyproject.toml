@@ -21,6 +21,9 @@ dev = ["pytest>=8"]
 mic = ["sounddevice>=0.4"]
 toml = ["tomli>=2.0; python_version < '3.11'"]
 
+[project.scripts]
+audiokit = "audiokit.__main__:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

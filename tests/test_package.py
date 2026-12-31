@@ -34,6 +34,11 @@ def test_public_api_exported():
         "write_segments_csv",
         "read_segments_csv",
         "segments_to_audformat_index",
+        "inspect_audio",
+        "AudioReport",
+        "AuditThresholds",
+        "audit_dataset",
+        "DatasetReport",
     }
     missing = {name for name in expected if not hasattr(audiokit, name)}
     assert not missing, f"missing exports: {missing}"

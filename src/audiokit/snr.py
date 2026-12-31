@@ -66,17 +66,19 @@ class SNREstimator:
 
         window = hamming(self.frame_length)
         log_energies = [self.calculate_log_energy(frame * window) for frame in frames]
+        snr, low_th, high_th = self._compare_quartiles(log_energies)
+        return snr, log_energies, low_th, high_th
 
-        low_th = float(np.percentile(log_energies, 25))
-        high_th = float(np.percentile(log_energies, 75))
-
-        low_frames = [e for e in log_energies if e <= low_th]
-        high_frames = [e for e in log_energies if e >= high_th]
-
+    def _compare_quartiles(self, log_energies) -> Tuple[float, float, float]:
+        """Return ``(snr_db, low_threshold, high_threshold)`` for the energies of all frames."""
+        energies = np.asarray(log_energies)
+        low_th = float(np.percentile(energies, 25))
+        high_th = float(np.percentile(energies, 75))
         snr = self.calculate_snr(
-            np.exp(np.mean(high_frames)), np.exp(np.mean(low_frames))
+            np.exp(np.mean(energies[energies >= high_th])),
+            np.exp(np.mean(energies[energies <= low_th])),
         )
-        return float(snr), log_energies, low_th, high_th
+        return float(snr), low_th, high_th
 
 
 def estimate_snr(signal, sample_rate, window_size: int = 320, hop_size: int = 160) -> float:
