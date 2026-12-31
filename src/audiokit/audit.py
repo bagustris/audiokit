@@ -129,7 +129,7 @@ class DatasetReport:
 
     def _write(self, path: "Path | str", text: str) -> None:
         """Write a report, but never in place of an input."""
-        if os.path.realpath(path) in self._inputs:
+        if os.path.realpath(path) in self._inputs or self._is_hard_link_to_input(path):
             raise AudiokitError(f"The report would overwrite an audio file or manifest: {path}")
         try:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -138,6 +138,11 @@ class DatasetReport:
                 f.write(text)
         except OSError as exc:
             raise AudiokitError(f"Can't write the report: {exc}") from exc
+
+    def _is_hard_link_to_input(self, path: "Path | str") -> bool:
+        if not os.path.exists(path) or os.stat(path).st_nlink < 2:
+            return False
+        return any(os.path.exists(name) and os.path.samefile(path, name) for name in self._inputs)
 
     def __str__(self) -> str:
         return "\n".join(_text_lines(self))

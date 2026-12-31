@@ -444,6 +444,31 @@ def test_audio_files_are_not_changed(messy, tmp_path):
     assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in root.rglob("*") if p.is_file()} == before
 
 
+@pytest.mark.parametrize("link", [os.link, os.symlink])
+def test_report_does_not_overwrite_an_input_through_a_link(messy, tmp_path, link):
+    root, options = messy
+    report = audit_dataset(root, **options)
+    for number, source in enumerate((root / "good" / "a.wav", options["splits"]["train"])):
+        before = source.read_bytes()
+        output = tmp_path / f"output{number}"
+        try:
+            link(source, output)
+        except OSError:
+            pytest.skip("the file system has no such links")
+        for write in (report.to_json, report.to_csv):
+            with pytest.raises(AudiokitError, match="would overwrite an audio file or manifest"):
+                write(output)
+        assert source.read_bytes() == before
+
+
+def test_report_replaces_an_older_report_with_links(dataset, tmp_path):
+    dataset("a.wav")
+    (tmp_path / "old.json").write_text("old")
+    os.link(tmp_path / "old.json", tmp_path / "backup.json")
+    audit_dataset(dataset.root).to_json(tmp_path / "old.json")
+    assert json.loads((tmp_path / "old.json").read_text())["schema_version"] == 1
+
+
 def test_report_that_cannot_be_written(dataset, tmp_path):
     dataset("a.wav")
     (tmp_path / "file").touch()
